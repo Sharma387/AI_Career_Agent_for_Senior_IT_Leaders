@@ -407,11 +407,43 @@ class JobService:
         )
         job_chunks = [{"content": doc.page_content, "metadata": meta} for doc, meta in job_chunks_result]
 
+        # Extract location from v1.0 schema if available, before using it
+        _v1 = profile.parsed_resume_v1 or {}
+        _v1_resume = _v1.get("resume", {})
+        _v1_pi = _v1_resume.get("personal_info", {})
+        _v1_loc = _v1_pi.get("location", {})
+        _location_str = ", ".join(p for p in [
+            _v1_loc.get("city", "") if isinstance(_v1_loc, dict) else "",
+            _v1_loc.get("country", "") if isinstance(_v1_loc, dict) else "",
+        ] if p)
+
         job_data = {
             "title": job.title,
             "company": job.company,
             "seniority_level": job.seniority_level,
         }
+
+        # Prepend personal info as a synthetic chunk so the resume agent always has name/contact
+        personal_info_chunk = {
+            "content": (
+                f"Full Name: {profile.full_name}\n"
+                f"Email: {profile.email or ''}\n"
+                f"Phone: {profile.phone or ''}\n"
+                f"Location: {_location_str}\n"
+                f"LinkedIn: {_v1_pi.get('linkedin', '') or profile.linkedin_url or ''}\n"
+                f"Title: {profile.headline or ''}"
+            ),
+            "metadata": {"section": "personal_info", "title": "Personal Information"},
+        }
+        career_chunks.insert(0, personal_info_chunk)
+
+        # Also include the original resume text as a chunk so the agent can replicate its exact format
+        if profile.raw_resume_text:
+            original_resume_chunk = {
+                "content": f"ORIGINAL RESUME TEXT (preserve this exact format):\n{profile.raw_resume_text}",
+                "metadata": {"section": "original_resume", "title": "Original Resume"},
+            }
+            career_chunks.insert(0, original_resume_chunk)
 
         resume_text = self.resume_agent.generate_resume(career_chunks, job_chunks, job_data)
         cover_letter_text = self.resume_agent.generate_cover_letter(career_chunks, job_chunks, job_data)
@@ -444,22 +476,12 @@ class JobService:
                 skills_dict[cat] = []
             skills_dict[cat].append(skill.name)
 
-        # Extract location and linkedin from v1.0 schema if available
-        v1 = profile.parsed_resume_v1 or {}
-        v1_resume = v1.get("resume", {})
-        v1_pi = v1_resume.get("personal_info", {})
-        v1_loc = v1_pi.get("location", {})
-        location_str = ", ".join(p for p in [
-            v1_loc.get("city", "") if isinstance(v1_loc, dict) else "",
-            v1_loc.get("country", "") if isinstance(v1_loc, dict) else "",
-        ] if p)
-
         profile_structured = {
             "full_name": profile.full_name,
             "email": profile.email or "",
             "phone": profile.phone or "",
-            "location": location_str,
-            "linkedin": v1_pi.get("linkedin", "") or profile.linkedin_url or "",
+            "location": _location_str,
+            "linkedin": _v1_pi.get("linkedin", "") or profile.linkedin_url or "",
             "headline": profile.headline or "",
             "summary": profile.summary or "",
             "resume_text": profile.raw_resume_text or "",

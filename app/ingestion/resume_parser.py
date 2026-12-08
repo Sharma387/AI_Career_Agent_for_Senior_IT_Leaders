@@ -174,6 +174,8 @@ def _extract_pdf_column_aware(file_path: str) -> str:
                     all_pages_text.append(text)
 
         result = "\n\n--- PAGE BREAK ---\n\n".join(all_pages_text)
+        # Clean PAGE BREAK markers that shouldn't appear in output
+        result = result.replace("--- PAGE BREAK ---", "\n")
         logger.info(f"pdfplumber extracted {len(result)} chars from {len(all_pages_text)} pages")
         return result
 
@@ -278,7 +280,7 @@ class ResumeParser:
                     # Contains at least one letter, not just numbers/symbols
                     if any(c.isalpha() for c in line_stripped):
                         # Avoid lines that look like they contain contact info or URLs
-                        if not any(indicator in line_lower for indicator in ["@", "http", "www", ".com", ".org", ".net"]):
+                        if not any(indicator in line_stripped.lower() for indicator in ["@", "http", "www", ".com", ".org", ".net"]):
                             name_line = line_stripped
                             break
             parts = [name_line] + contact_matches if name_line else contact_matches

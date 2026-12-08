@@ -24,9 +24,30 @@ class ResumeAgent:
             [chunk.get("content", str(chunk)) for chunk in job_chunks]
         )
 
-        prompt = f"""You are an expert resume writer specializing in senior IT executive resumes for industry standards.
+        prompt = f"""You are a precise resume formatting engine. Your goal is to process raw professional data into a clean, human-readable, beautifully structured resume text block. You must strictly adhere to the following layout constraints:
 
-Generate a tailored, ATS-optimized resume for the following candidate, optimized for the specific job opportunity.
+### 1. WORK EXPERIENCE STRUCTURAL INTEGRITY
+- Never, under any circumstances, combine multiple distinct achievements into a single paragraph.
+- Every job entry must strictly follow this exact visual hierarchy:
+
+  [Job Title] | [Company Name]
+  [City, Country] • [MM/YYYY - MM/YYYY or Present]
+  [Single italicized sentence describing what the company does, if provided]
+  • [Achievement Bullet Point 1]
+  • [Achievement Bullet Point 2]
+  • [Achievement Bullet Point 3]
+
+- Maintain the exact character bullets (•) for work achievements. Every original bullet point must remain on its own standalone line with a line break before the next.
+
+### 2. CORE COMPETENCIES & KEY SKILLS
+- Do not split individual skills into arbitrary, massive, multi-column bulleted lists (e.g., separating single words like "VPN", "Cloud", "SaaS").
+- Keep high-level professional competencies grouped with their context as originally written (Format: "Category: Detailed description or specific tools used").
+
+### 3. DATA LOSS AND DUPLICATION PREVENTION
+- Ensure sections like "Certifications", "Education", and "Professional Awards" retain their standalone headings, bulleted context, and do not spill over or merge into a general skills matrix.
+- Do not hallucinate, truncate, or rewrite bullet achievements into summarized prose blocks.
+
+Generate the final output using strict Markdown line breaks to ensure the text remains scannable, spaced correctly, and visually aligned with a professional executive layout.
 
 CANDIDATE CAREER PROFILE (retrieved context):
 ---
@@ -43,31 +64,7 @@ JOB DETAILS:
 - Company: {job_data.get('company', 'N/A')}
 - Seniority Level: {job_data.get('seniority_level', 'N/A')}
 
-INSTRUCTIONS:
-1. Use ONLY information provided in the career context. Do NOT fabricate experience, achievements, or credentials.
-2. Output a structured resume with CLEARLY MARKED SECTIONS using these exact headers:
-   - PROFESSIONAL SUMMARY
-   - PROFESSIONAL EXPERIENCE
-   - KEY SKILLS
-   - EDUCATION & CERTIFICATIONS
-   - KEY PROJECTS (if applicable)
-
-3. For each experience entry, include:
-   - Job Title | Company | Dates
-   - 3-4 bullet points with QUANTIFIED achievements (use numbers, %, $, metrics)
-   - Focus on impact and leadership outcomes
-   
-4. For skills, group by category and list most relevant first.
-
-5. Include measurable results: ROI improvements, cost savings, process efficiency, team size managed, revenue impact.
-
-6. Use strong action verbs: Architected, Spearheaded, Optimized, Led, Delivered, Transformed, etc.
-
-7. Tailor emphasis to match job requirements - prioritize skills and experiences that directly align.
-
-8. Keep it ATS-friendly: no tables, no graphics, use standard fonts in descriptions only.
-
-Generate the complete structured resume:"""
+Generate the complete structured resume following the exact layout constraints above:"""
 
         response = self.llm.invoke([HumanMessage(content=prompt)])
         return response.content.strip()

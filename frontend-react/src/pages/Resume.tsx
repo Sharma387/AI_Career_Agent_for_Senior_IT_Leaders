@@ -123,7 +123,9 @@ export function Resume() {
   useEffect(() => {
     api.profile.getAvailableModels().then(res => {
       setAvailableModels(res.data);
-      setSelectedModel(`ollama:${res.data.default}`);
+      // Default to deterministic (fast, no AI) if available
+      const deterministic = res.data.local.find((m: any) => m.id === 'deterministic');
+      setSelectedModel(deterministic?.id || res.data.default || 'deterministic');
     }).catch(() => null);
   }, []);
 
@@ -314,6 +316,9 @@ export function Resume() {
               <a href={api.profile.downloadResumeDocx(profileId)} download className="btn-primary text-xs">
                 <Download className="w-3 h-3 mr-1" /> Generated Word
               </a>
+              <a href={api.profile.downloadResumePdf(profileId)} download className="btn-primary text-xs">
+                <Download className="w-3 h-3 mr-1" /> Generated PDF
+              </a>
             </div>
           )}
         </div>
@@ -343,13 +348,18 @@ export function Resume() {
                 }}
                 className="input-field w-full"
               >
+                <optgroup label="Omniroute (Local Gateway)">
+                  {availableModels.local.filter((m: any) => m.provider === 'omniroute').map((m: any) => (
+                    <option key={m.id} value={m.id}>{m.name}</option>
+                  ))}
+                </optgroup>
                 <optgroup label="Local Models (Ollama)">
-                  {availableModels.local.map(m => (
+                  {availableModels.local.filter((m: any) => m.provider === 'ollama').map((m: any) => (
                     <option key={m.id} value={m.id}>{m.name} {m.size_gb ? `(${m.size_gb}GB)` : ''}</option>
                   ))}
                 </optgroup>
                 <optgroup label="Cloud Models">
-                  {availableModels.cloud.map(m => (
+                  {availableModels.cloud.map((m: any) => (
                     <option key={m.id} value={m.id}>{m.name}</option>
                   ))}
                 </optgroup>
@@ -478,6 +488,9 @@ export function Resume() {
               <a href={api.profile.downloadResumeDocx(profileId)} download className="btn-primary text-xs">
                 <Download className="w-3 h-3 mr-1" /> Word
               </a>
+              <a href={api.profile.downloadResumePdf(profileId)} download className="btn-primary text-xs">
+                <Download className="w-3 h-3 mr-1" /> PDF
+              </a>
             </div>
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -517,6 +530,9 @@ export function Resume() {
                 <a href={api.profile.downloadResumeDocx(profileId)} download className="btn-primary text-xs">
                   <Download className="w-3 h-3 mr-1" /> Word
                 </a>
+                <a href={api.profile.downloadResumePdf(profileId)} download className="btn-primary text-xs">
+                  <Download className="w-3 h-3 mr-1" /> PDF
+                </a>
                 <button onClick={() => setShowResumePopup(false)} className="text-slate-400 hover:text-white ml-2">
                   ✕
                 </button>
@@ -525,7 +541,7 @@ export function Resume() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-0 flex-1 overflow-hidden">
               <div className="border-r border-[#1E2D4A] p-4 overflow-y-auto">
                 <h3 className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-3">Original Content</h3>
-                <pre className="text-xs text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">{profile.raw_resume_text || 'No resume text'}</pre>
+                <pre className="text-xs text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">{profile?.raw_resume_text || 'No resume text'}</pre>
               </div>
               <div className="overflow-hidden">
                 <iframe

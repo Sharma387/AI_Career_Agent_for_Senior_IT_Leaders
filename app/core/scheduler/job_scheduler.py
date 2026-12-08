@@ -112,7 +112,7 @@ class JobScrapingScheduler:
         except Exception as e:
             logger.error(f"Error in full Seek scraping: {e}")
 
-    async def _scrape_all_incremental(self):
+    async def scrape_all_incremental(self):
         """Run incremental scraping for all enabled sources."""
         logger.info("Starting incremental scraping for all sources...")
         tasks = []
@@ -126,7 +126,7 @@ class JobScrapingScheduler:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _scrape_all_full(self):
+    async def scrape_all_full(self):
         """Run full scraping for all enabled sources."""
         logger.info("Starting full scraping for all sources...")
         tasks = []
@@ -183,7 +183,7 @@ class JobScrapingScheduler:
             hour_str = ",".join(incremental_hours)
 
             self.scheduler.add_job(
-                self._scrape_all_incremental,
+                self.scrape_all_incremental,
                 trigger=CronTrigger(
                     hour=hour_str,  # Every 2 hours during business hours
                     minute="0",  # At the top of the hour
@@ -202,7 +202,7 @@ class JobScrapingScheduler:
         # Full scraping once daily at configured time
         if settings.SCHEDULER_FULL_ENABLED:
             self.scheduler.add_job(
-                self._scrape_all_full,
+                self.scrape_all_full,
                 trigger=CronTrigger(
                     hour=settings.FULL_SCRAPE_TIME_HOUR,
                     minute=settings.FULL_SCRAPE_TIME_MINUTE,

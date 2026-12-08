@@ -112,7 +112,11 @@ class CareerExpander:
     @property
     def llm(self):
         if self._llm is None:
-            self._llm = get_llm(temperature=0.3)
+            try:
+                self._llm = get_llm(temperature=0.3)
+            except Exception as e:
+                logger.warning(f"Could not initialize LLM: {e}. Will use fallback.")
+                self._llm = None
         return self._llm
 
     def expand_from_parsed(self, parsed_resume: dict) -> dict:
@@ -124,6 +128,11 @@ class CareerExpander:
         - Output: projects, STAR stories, achievements
         - Does NOT re-extract skills or re-parse structure
         """
+        # If no LLM available, use fallback immediately
+        if self.llm is None:
+            logger.info("No LLM available, using parsed data directly")
+            return self._ensure_defaults(self._fallback_from_parsed(parsed_resume))
+
         # Only pass experience data — skills are already handled by parser
         structured_input = {
             "name": parsed_resume.get("full_name", ""),
@@ -144,6 +153,11 @@ class CareerExpander:
             response = self.llm.invoke(messages)
             raw = response.content.strip()
 
+            # Handle thinking blocks ( models that wrap output in <think>...</think>)
+            if "<think>" in raw:
+                import re
+                raw = re.sub(r'<think>.*?</think>', '', raw, flags=re.DOTALL).strip()
+
             if "```" in raw:
                 parts = raw.split("```")
                 if len(parts) >= 3:
@@ -155,7 +169,13 @@ class CareerExpander:
             profile = json.loads(raw)
 
             # CRITICAL: Do not let expander override skills — use parser's skills
-            profile["skills_by_category"] = parsed_resume.get("skills", {})
+            parser_skills = parsed_resume.get("skills", {})
+            if isinstance(parser_skills, list):
+                profile["skills_by_category"] = {"Skills": parser_skills}
+            elif isinstance(parser_skills, dict):
+                profile["skills_by_category"] = parser_skills
+            else:
+                profile["skills_by_category"] = {}
 
         except json.JSONDecodeError:
             logger.warning("Career expander returned non-JSON, using fallback")
@@ -234,10 +254,17 @@ class CareerExpander:
                     "star_stories": [],
                 })
 
+        # Ensure skills_by_category is always a dict
+        skills = parsed_resume.get("skills", {})
+        if isinstance(skills, list):
+            skills = {"Skills": skills}
+        elif not isinstance(skills, dict):
+            skills = {}
+
         return {
             "summary": parsed_resume.get("summary", ""),
             "detailed_projects": projects,
-            "skills_by_category": parsed_resume.get("skills", {}),
+            "skills_by_category": skills,
             "key_achievements": [],
             "interview_stories": [],
         }

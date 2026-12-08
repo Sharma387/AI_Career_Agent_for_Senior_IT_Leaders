@@ -13,6 +13,7 @@ from app.db.models import (
     JobPosting,
     MatchResult,
     ApplicationStatus,
+    User,
 )
 
 
@@ -32,8 +33,17 @@ def session(sync_engine):
         s.rollback()
 
 
+def _make_user(session: Session, email: str = "test@example.com") -> User:
+    user = User(email=email, hashed_password="pw", full_name="Test")
+    session.add(user)
+    session.flush()
+    return user
+
+
 def test_career_profile_create(session: Session):
+    user = _make_user(session, "jane@example.com")
     profile = CareerProfile(
+        user_id=user.id,
         full_name="Jane Doe",
         email="jane@example.com",
         phone="555-0000",
@@ -54,7 +64,8 @@ def test_career_profile_create(session: Session):
 
 
 def test_project_create(session: Session):
-    profile = CareerProfile(full_name="Bob", email="bob@test.com")
+    user = _make_user(session, "bob@test.com")
+    profile = CareerProfile(user_id=user.id, full_name="Bob", email="bob@test.com")
     session.add(profile)
     session.flush()
 
@@ -81,7 +92,8 @@ def test_project_create(session: Session):
 
 
 def test_skill_create(session: Session):
-    profile = CareerProfile(full_name="Alice", email="alice@test.com")
+    user = _make_user(session, "alice@test.com")
+    profile = CareerProfile(user_id=user.id, full_name="Alice", email="alice@test.com")
     session.add(profile)
     session.flush()
 
@@ -120,7 +132,8 @@ def test_application_status_enum():
 
 
 def test_cascade_delete(session: Session):
-    profile = CareerProfile(full_name="Cascade", email="cascade@test.com")
+    user = _make_user(session, "cascade@test.com")
+    profile = CareerProfile(user_id=user.id, full_name="Cascade", email="cascade@test.com")
     session.add(profile)
     session.flush()
 
@@ -139,7 +152,8 @@ def test_cascade_delete(session: Session):
 
 
 def test_match_result_create(session: Session):
-    profile = CareerProfile(full_name="Match", email="match@test.com")
+    user = _make_user(session, "match@test.com")
+    profile = CareerProfile(user_id=user.id, full_name="Match", email="match@test.com")
     session.add(profile)
     session.flush()
 

@@ -36,10 +36,19 @@ def mock_tracking_service():
         yield mock
 
 
+def _mock_user():
+    from unittest.mock import MagicMock
+    user = MagicMock()
+    user.id = 1
+    user.email = "test@example.com"
+    user.is_active = True
+    return user
+
+
 @pytest.fixture
 async def client():
     async def override_auth():
-        return None
+        return _mock_user()
     app.dependency_overrides[get_current_user] = override_auth
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:

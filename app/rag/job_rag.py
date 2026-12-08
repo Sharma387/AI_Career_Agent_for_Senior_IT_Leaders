@@ -16,10 +16,16 @@ class JobRAG:
         self.splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
 
     def ingest_job(self, job_data: dict):
+        job_id = str(job_data.get("job_id", ""))
+        # Clear existing chunks for this job before re-adding to prevent accumulation
+        existing = self.client._collection.get(where={"job_id": job_id})
+        if existing["ids"]:
+            self.client._collection.delete(ids=existing["ids"])
+
         docs = []
 
         text = (
-            f"Job ID: {job_data.get('job_id', '')}\n"
+            f"Job ID: {job_id}\n"
             f"Title: {job_data.get('title', '')}\n"
             f"Company: {job_data.get('company', '')}\n"
             f"Seniority Level: {job_data.get('seniority_level', '')}\n"
@@ -31,7 +37,7 @@ class JobRAG:
         chunks = self.splitter.split_text(text)
         metadata = {
             "type": "job",
-            "job_id": job_data.get("job_id", ""),
+            "job_id": job_id,
             "company": job_data.get("company", ""),
             "title": job_data.get("title", ""),
         }

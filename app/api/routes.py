@@ -7,7 +7,7 @@ from datetime import datetime
 from io import BytesIO
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import Optional
@@ -23,9 +23,10 @@ from app.services.tracking_service import TrackingService
 from app.services.document_service import (
     render_resume_html,
     render_cover_letter_html,
-    generate_resume_docx,
     generate_cover_letter_docx,
 )
+from app.ingestion.executive_renderer import generate_resume_docx
+from app.agents.persona_resume_builder import PersonaResumeBuilder
 from app.core.config import settings
 from app.ingestion.seek_models import SeekSearchParams
 from app.ingestion.linkedin_models import LinkedInJobIngestRequest, LinkedInJobIngestResponse
@@ -35,18 +36,30 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_filename(filename: str) -> str:
+    """Remove characters that could enable header injection from filenames."""
+    import re
+    # Remove any characters that aren't alphanumeric, dash, underscore, dot, or space
+    sanitized = re.sub(r'[^\w.\- ]', '', filename)
+    # Prevent directory traversal
+    sanitized = sanitized.replace('..', '').replace('/', '').replace('\\', '')
+    return sanitized or "download"
+
+
 @router.get("/api/models/available")
 async def get_available_models():
     """Return available local and cloud models for resume parsing."""
     models = {
-        "local": [],
+        "local": [
+            {"id": "deterministic", "name": "Deterministic (No AI - Fast & Accurate)", "provider": "deterministic", "requires_key": False},
+        ],
         "cloud": [
             {"id": "openai:gpt-4o", "name": "GPT-4o (OpenAI)", "provider": "openai", "requires_key": True},
             {"id": "openai:gpt-4o-mini", "name": "GPT-4o Mini (OpenAI)", "provider": "openai", "requires_key": True},
             {"id": "anthropic:claude-sonnet-4-20250514", "name": "Claude Sonnet 4 (Anthropic)", "provider": "anthropic", "requires_key": True},
             {"id": "anthropic:claude-3-haiku-20240307", "name": "Claude Haiku (Anthropic)", "provider": "anthropic", "requires_key": True},
         ],
-        "default": settings.OLLAMA_MODEL,
+        "default": "deterministic",
     }
 
     # Fetch local Ollama models
@@ -73,6 +86,47 @@ async def get_available_models():
             "provider": "ollama",
             "requires_key": False,
         })
+
+    # Fetch Omniroute models (OpenAI-compatible gateway)
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{settings.OMNIROUTE_BASE_URL}/models")
+            if resp.status_code == 200:
+                data = resp.json()
+                # Filter for chat models only (exclude embedding/image/audio/video types)
+                seen = set()
+                for m in data.get("data", []):
+                    model_id = m.get("id", "")
+                    model_type = m.get("type", "")
+                    # Skip non-chat models
+                    if model_type in ("embedding", "image", "video", "audio"):
+                        continue
+                    # Skip duplicates
+                    if model_id in seen:
+                        continue
+                    seen.add(model_id)
+                    display_name = m.get("name", model_id)
+                    # Mark as free if no API key required
+                    is_free = "free" in model_id.lower() or "free" in display_name.lower()
+                    models["local"].append({
+                        "id": f"omniroute:{model_id}",
+                        "name": f"{display_name} (Omniroute{' Free' if is_free else ''})",
+                        "provider": "omniroute",
+                        "requires_key": False,
+                    })
+                # Set default Omniroute model if configured
+                if settings.OMNIROUTE_MODEL:
+                    models["default"] = settings.OMNIROUTE_MODEL
+    except Exception:
+        # Omniroute not reachable — add default model as fallback
+        if settings.OMNIROUTE_MODEL:
+            models["local"].append({
+                "id": f"omniroute:{settings.OMNIROUTE_MODEL}",
+                "name": f"{settings.OMNIROUTE_MODEL} (Omniroute)",
+                "provider": "omniroute",
+                "requires_key": False,
+            })
 
     return models
 
@@ -117,13 +171,19 @@ class UpdateResumeRequest(BaseModel):
     cover_letter_text: str | None = None
 
 
+class TailorResumeRequest(BaseModel):
+    job_description: str
+    profile_id: int | None = None
+    candidate_data: str | None = None
+
+
 @router.post("/api/profile/upload-resume")
 async def upload_resume(
     file: UploadFile = File(...),
-    model: str = Query(default=None, description="Model to use for parsing (e.g. ollama:qwen3.5:latest, openai:gpt-4o)"),
-    api_key: str = Query(default=None, description="API key for cloud models"),
+    model: str = Form(default=None, description="Model to use for parsing (e.g. ollama:qwen3.5:latest, openai:gpt-4o)"),
+    api_key: str = Form(default=None, description="API key for cloud models"),
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
     allowed = {"application/pdf", "application/x-pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain"}
     if file.content_type not in allowed:
@@ -151,7 +211,7 @@ async def upload_resume(
     try:
         result = await profile_service.upload_resume(
             tmp_path, db_session,
-            user_id=user.id if user else None,
+            user_id=user.id,
             original_file_data=content,
             original_file_name=file.filename or f"resume{suffix}",
             parse_model=model,
@@ -168,7 +228,7 @@ async def get_my_profile(
     db_session: AsyncSession = Depends(get_db),
 ):
     result = await db_session.execute(
-        select(CareerProfile).where(CareerProfile.user_id == user.id).order_by(CareerProfile.id.desc()).limit(1)
+        select(CareerProfile).where(CareerProfile.user_id == user.id)
     )
     profile = result.scalar_one_or_none()
     if not profile:
@@ -201,7 +261,6 @@ async def download_base_resume_html(
 
     html = profile.formatted_resume_html or ""
     if not html:
-        from app.services.document_service import render_resume_html
         profile_data = await _get_profile_structured(profile_id, db_session)
         html = render_resume_html(profile_data)
 
@@ -229,7 +288,7 @@ async def get_original_resume(
     if not profile or not profile.original_file_data:
         raise HTTPException(status_code=404, detail="Original resume file not found")
 
-    filename = profile.original_file_name or "resume"
+    filename = _sanitize_filename(profile.original_file_name or "resume")
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "pdf"
 
     media_types = {
@@ -270,6 +329,32 @@ async def download_base_resume_docx(
     )
 
 
+@router.get("/api/profile/{profile_id}/resume/pdf")
+async def download_base_resume_pdf(
+    profile_id: int,
+    token: str = Query(default=None, description="JWT token (for direct download links)"),
+    db_session: AsyncSession = Depends(get_db),
+    user: User | None = Depends(get_current_user_flexible),
+):
+    result = await db_session.execute(
+        select(CareerProfile).where(CareerProfile.id == profile_id)
+    )
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    profile_data = await _get_profile_structured(profile_id, db_session)
+
+    from app.services.document_service import generate_resume_pdf
+    pdf_bytes = generate_resume_pdf(profile_data)
+
+    return StreamingResponse(
+        BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=resume_{profile_id}.pdf"},
+    )
+
+
 @router.post("/api/profile/{profile_id}/project")
 async def add_profile_project(
     profile_id: int,
@@ -287,6 +372,7 @@ async def add_profile_project(
 async def add_job(
     request: AddJobRequest,
     db_session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_user),
 ):
     result = await job_service.add_job(request.text, source=request.source, db_session=db_session)
     return result
@@ -397,14 +483,8 @@ async def scrape_jobs(
     location: str = "",
     page: int = 1,
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Scrape jobs from a specific source.
-    Requires authentication.
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     search_params = {
         "keywords": keywords,
@@ -433,14 +513,8 @@ async def scrape_multiple_jobs(
     location: str = "",
     page: int = 1,
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Scrape jobs from multiple sources.
-    Requires authentication.
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     search_params = {
         "keywords": keywords,
@@ -521,6 +595,88 @@ async def generate_materials(
     if not result:
         raise HTTPException(status_code=404, detail="Job or profile not found")
     return result
+
+
+def _build_candidate_data_text(profile: dict) -> str:
+    """Flatten a structured profile into a Master Experience Database text block for the persona builder."""
+    lines: list[str] = []
+    lines.append(f"Name: {profile.get('full_name', '')}")
+    if profile.get("headline"):
+        lines.append(f"Headline: {profile['headline']}")
+    if profile.get("location"):
+        lines.append(f"Location: {profile['location']}")
+    if profile.get("summary"):
+        lines.append(f"\nProfessional Summary:\n{profile['summary']}")
+
+    skills = profile.get("skills", {})
+    if skills:
+        lines.append("\nSkills:")
+        for category, names in skills.items():
+            if names:
+                lines.append(f"- {category}: {', '.join(names)}")
+
+    experiences = (
+        (profile.get("parsed_resume_v1") or {}).get("resume", {}).get("work_experience", [])
+    )
+    if experiences:
+        lines.append("\nWork Experience:")
+        for exp in experiences:
+            lines.append(
+                f"- {exp.get('role_title', '')} | {exp.get('company', '')} "
+                f"({exp.get('start_date', '')} - {exp.get('end_date', '')})"
+            )
+            for resp in exp.get("responsibilities", []) or []:
+                lines.append(f"  • {resp}")
+            for ach in exp.get("achievements", []) or []:
+                text = ach.get("statement", "") if isinstance(ach, dict) else str(ach)
+                if text:
+                    lines.append(f"  • {text}")
+
+    projects = profile.get("projects", [])
+    if projects:
+        lines.append("\nProjects & STAR Stories:")
+        for p in projects:
+            lines.append(f"- {p.get('title', '')} ({p.get('role', '')})")
+            if p.get("description"):
+                lines.append(f"  Description: {p['description']}")
+            if p.get("impact"):
+                lines.append(f"  Impact: {p['impact']}")
+
+    certs = profile.get("certifications", [])
+    if certs:
+        lines.append("\nCertifications:")
+        for c in certs:
+            lines.append(f"- {c.get('name', '')} | {c.get('issuer', '')}")
+
+    return "\n".join(lines).strip()
+
+
+@router.post("/api/resume/tailor")
+async def tailor_resume(
+    request: TailorResumeRequest,
+    user: User = Depends(require_user),
+    db_session: AsyncSession = Depends(get_db),
+):
+    """Analyze a JD, select the best Senior PM persona template, and return a tailored Markdown resume."""
+    candidate_data = request.candidate_data
+    if not candidate_data and request.profile_id is not None:
+        profile = await _get_profile_structured(request.profile_id, db_session, user_id=user.id)
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        candidate_data = _build_candidate_data_text(profile)
+
+    if not candidate_data:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either profile_id or candidate_data.",
+        )
+
+    builder = PersonaResumeBuilder()
+    analysis, tailored = builder.build_resume(request.job_description, candidate_data)
+    return {
+        "persona_analysis": analysis,
+        "tailored_resume_markdown": tailored,
+    }
 
 
 @router.post("/api/applications/track")
@@ -923,14 +1079,8 @@ async def get_search_usage():
 @router.get("/api/scheduler/status")
 async def get_scheduler_status(
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Get the current status of the job scraping scheduler.
-    Requires authentication.
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     # Return scheduler status from the global instance
     from app.core.scheduler.job_scheduler import job_scheduler
@@ -972,18 +1122,12 @@ async def get_scheduler_status(
 @router.post("/api/scheduler/trigger-incremental")
 async def trigger_scheduler_incremental(
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Manually trigger an incremental scrape via the scheduler.
-    Requires authentication.
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     # Trigger the incremental scrape function directly
     from app.core.scheduler.job_scheduler import job_scheduler
-    await job_scheduler._scrape_all_incremental()
+    await job_scheduler.scrape_all_incremental()
 
     return {"message": "Incremental scrape triggered successfully"}
 
@@ -991,18 +1135,12 @@ async def trigger_scheduler_incremental(
 @router.post("/api/scheduler/trigger-full")
 async def trigger_scheduler_full(
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Manually trigger a full scrape via the scheduler.
-    Requires authentication.
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     # Trigger the full scrape function directly
     from app.core.scheduler.job_scheduler import job_scheduler
-    await job_scheduler._scrape_all_full()
+    await job_scheduler.scrape_all_full()
 
     return {"message": "Full scrape triggered successfully"}
 
@@ -1022,32 +1160,15 @@ class ScrapeTriggerRequest(BaseModel):
 async def trigger_job_scrape(
     request: ScrapeTriggerRequest,
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Trigger job scraping manually or via external scheduler.
-    Requires authentication for security.
-
-    This endpoint can be called by external schedulers (cron, GitHub Actions,
-    AWS EventBridge, Azure Logic Apps, Cloud Scheduler, etc.) to initiate
-    job scraping on demand.
-
-    Args:
-        request: Scrape configuration including source, keywords, location, etc.
-        db_session: Database session
-        user: Current authenticated user (required for security)
-
-    Returns:
-        Dictionary with scraping results and statistics
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     # Prepare search parameters
     search_params = {
         "keywords": request.keywords,
         "location": request.location,
-        "page": 1
+        "page": 1,
+        "force": request.force,
     }
 
     # Add time filter for incremental scraping if hours specified
@@ -1110,23 +1231,8 @@ async def trigger_incremental_scrape(
     hours: int = Query(2, description="Hours back to look for new jobs"),
     source: Optional[str] = Query(None, description="Specific source to scrape (linkedin, seek, etc.)"),
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Trigger incremental job scraping for recently posted jobs.
-    Designed to be called every 2 hours during business hours.
-
-    Args:
-        hours: How many hours back to look for new jobs (default: 2)
-        source: Specific source to scrape or None for all sources
-        db_session: Database session
-        user: Current authenticated user (required for security)
-
-    Returns:
-        Dictionary with scraping results and statistics
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     if hours <= 0:
         raise HTTPException(status_code=400, detail="Hours must be positive")
@@ -1145,22 +1251,8 @@ async def trigger_incremental_scrape(
 async def trigger_full_scrape(
     source: Optional[str] = Query(None, description="Specific source to scrape (linkedin, seek, etc.)"),
     db_session: AsyncSession = Depends(get_db),
-    user: User | None = Depends(get_current_user),
+    user: User = Depends(require_user),
 ):
-    """
-    Trigger full job scraping for all jobs.
-    Designed to be called once daily for complete refresh.
-
-    Args:
-        source: Specific source to scrape or None for all sources
-        db_session: Database session
-        user: Current authenticated user (required for security)
-
-    Returns:
-        Dictionary with scraping results and statistics
-    """
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
     # Use the trigger endpoint with no time filter for full scrape
     request = ScrapeTriggerRequest(
@@ -1189,17 +1281,13 @@ async def scrape_seek_jobs(
     Returns:
         SeekScrapeResult with counts of new jobs, duplicates, and errors.
     """
-    from app.ingestion.seek_models import BrowserProfileLocked
-
     try:
         from app.ingestion.seek_scraper_service import SeekScrapingService
+        from app.ingestion.seek_models import BrowserProfileLocked
     except ImportError:
         raise HTTPException(
             status_code=503,
-            detail=(
-                "Playwright is not installed. Install it with: "
-                "pip install playwright && python -m playwright install chromium"
-            ),
+            detail="Playwright not installed. Run: pip install playwright && python -m playwright install chromium",
         )
 
     try:
@@ -1212,17 +1300,9 @@ async def scrape_seek_jobs(
     except BrowserProfileLocked as e:
         raise HTTPException(
             status_code=409,
-            detail=f"Chrome profile is locked by another process. Close other Chrome instances and retry. {e}",
+            detail="Chrome profile is locked. Close other Chrome instances and retry.",
         )
     except Exception as e:
-        if "playwright" in str(e).lower() and ("install" in str(e).lower() or "not found" in str(e).lower()):
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Playwright browser not available. Install with: "
-                    "python -m playwright install chromium"
-                ),
-            )
         logger.error(f"Error during Seek scrape: {e}")
         raise HTTPException(status_code=500, detail=f"Seek scraping failed: {e}")
 

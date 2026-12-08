@@ -1,6 +1,6 @@
 from pathlib import Path
 from pydantic_settings import BaseSettings
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -35,20 +35,34 @@ class Settings(BaseSettings):
 
     OLLAMA_BASE_URL: str = Field(
         default="http://localhost:11434",
-        description="Ollama server URL",
+        description="Ollama server URL (only used if LLM_PROVIDER=ollama)",
     )
     OLLAMA_MODEL: str = Field(
-        default="qwen3.5:latest",
-        description="Ollama model name (fast parser)",
+        default="",
+        description="Ollama model name (only used if LLM_PROVIDER=ollama)",
     )
-    OLLAMA_HQ_MODEL: str = Field(
-        default="gemma4:e4b",
-        description="Ollama high-quality model for rewrites/expansion (optional)",
+
+    # Omniroute (OpenAI-compatible local/remote gateway)
+    OMNIROUTE_BASE_URL: str = Field(
+        default="http://localhost:20128/v1",
+        description="Omniroute server URL (OpenAI-compatible API)",
+    )
+    OMNIROUTE_API_KEY: str = Field(
+        default="",
+        description="Omniroute API key (optional, depends on server config)",
+    )
+    OMNIROUTE_MODEL: str = Field(
+        default="kiro/claude-haiku-4.5",
+        description="Omniroute model for fast resume parsing",
+    )
+    OMNIROUTE_HQ_MODEL: str = Field(
+        default="kiro/claude-sonnet-4.5",
+        description="Omniroute high-quality model for rewrites/expansion",
     )
 
     LLM_PROVIDER: str = Field(
         default="anthropic",
-        description="LLM provider: 'anthropic' (Claude), 'nvidia' (remote), or 'ollama' (local fallback)",
+        description="LLM provider: 'anthropic' (Claude), 'nvidia' (remote), 'ollama' (local), or 'omniroute' (local gateway)",
     )
     EMBEDDING_MODEL: str = Field(
         default="all-MiniLM-L6-v2", description="Sentence-transformers model"
@@ -60,7 +74,17 @@ class Settings(BaseSettings):
     TOP_K_RETRIEVAL: int = 5
     MATCH_SCORE_THRESHOLD: float = 60.0
 
-    JWT_SECRET_KEY: str = Field(default="", description="Secret key for JWT tokens. Empty = auth disabled.")
+    JWT_SECRET_KEY: str = Field(default="", description="Secret key for JWT tokens. Required.")
+
+    @model_validator(mode="after")
+    def _validate_jwt(self):
+        if not self.JWT_SECRET_KEY:
+            raise ValueError(
+                "JWT_SECRET_KEY is required. Set it in your .env file.\n"
+                "Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(32))'"
+            )
+        return self
+
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
 
@@ -113,7 +137,7 @@ class Settings(BaseSettings):
     ADZUNA_RESULTS_PER_PAGE: int = Field(default=20, description="Number of results per Adzuna API call")
     ADZUNA_MONTHLY_LIMIT: int = Field(default=250, description="Monthly API call limit for Adzuna free tier")
 
-    model_config = ConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = ConfigDict(env_file=".env", env_file_encoding="utf-8", validate_default=True)
 
 
 settings = Settings()

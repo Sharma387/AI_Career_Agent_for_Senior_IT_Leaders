@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.profile_service import ProfileService
 from app.services.job_service import JobService
 from app.services.document_service import _parse_resume_text
-from app.db.models import CareerProfile, JobPosting, Project, Skill, Certification
+from app.db.models import CareerProfile, JobPosting, Project, Skill, Certification, User
 from app.agents.resume_agent import ResumeAgent
 
 
@@ -24,8 +24,13 @@ class TestIssue2ResomeDisplayAfterUpload:
         Issue 2 Fix: get_profile() should return formatted_resume_html
         so the frontend can display the formatted resume immediately after upload
         """
+        user = User(email="john@example.com", hashed_password="pw", full_name="John Doe")
+        db_session.add(user)
+        await db_session.flush()
+
         # Create a test profile with formatted HTML
         profile = CareerProfile(
+            user_id=user.id,
             full_name="John Doe",
             email="john@example.com",
             raw_resume_text="My resume text",
@@ -36,7 +41,7 @@ class TestIssue2ResomeDisplayAfterUpload:
         
         # Get the profile
         service = ProfileService()
-        result = await service.get_profile(profile.id, db_session)
+        result = await service.get_profile(profile.id, db_session, user_id=user.id)
         
         # Verify formatted_resume_html is in the response
         assert "profile" in result
@@ -70,11 +75,19 @@ class TestIssue2ResomeDisplayAfterUpload:
                 with patch("app.services.profile_service.render_resume_html") as mock_render:
                     mock_render.return_value = "<html><body>Formatted</body></html>"
                     
+                    user = User(
+                        email="test@example.com",
+                        hashed_password="test",
+                        full_name="Test User",
+                    )
+                    db_session.add(user)
+                    await db_session.flush()
+
                     service = ProfileService()
                     result = await service.upload_resume(
                         "dummy_path.pdf",
                         db_session,
-                        user_id=None
+                        user_id=user.id
                     )
                     
                     # Verify response includes both text and HTML
@@ -196,13 +209,17 @@ class TestIssue3DocumentCustomization:
         db_session.add(job)
         await db_session.flush()
         
+        user = User(email="jane@example.com", hashed_password="pw", full_name="Jane Doe")
+        db_session.add(user)
+        await db_session.flush()
+
         profile = CareerProfile(
+            user_id=user.id,
             full_name="Jane Doe",
             email="jane@example.com",
             raw_resume_text="My resume",
             summary="Engineering leader",
         )
-        profile.user_id = None
         db_session.add(profile)
         await db_session.flush()
         

@@ -3,17 +3,32 @@ API usage tracker for job search providers.
 Tracks daily/monthly call counts and enforces limits.
 """
 
+import fcntl
 import json
 import logging
+from contextlib import contextmanager
 from datetime import datetime, date
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Generator
 
 from app.core.config import DATA_DIR
 
 logger = logging.getLogger(__name__)
 
 USAGE_FILE = DATA_DIR / "api_usage.json"
+LOCK_FILE = DATA_DIR / "api_usage.lock"
+
+
+@contextmanager
+def _usage_lock() -> Generator[None, None, None]:
+    """File-based exclusive lock to prevent concurrent access to usage data."""
+    lock_path = str(LOCK_FILE)
+    with open(lock_path, "a") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def _load_usage() -> Dict[str, Any]:
@@ -56,7 +71,8 @@ def _get_usage() -> Dict[str, Any]:
 
 def get_usage_stats() -> Dict[str, Any]:
     """Get current API usage statistics."""
-    data = _get_usage()
+    with _usage_lock():
+        data = _get_usage()
     from app.core.config import settings
     monthly_limit = settings.ADZUNA_MONTHLY_LIMIT
 
@@ -79,7 +95,8 @@ def can_search(keywords: str, provider: str = "adzuna") -> Dict[str, Any]:
         Dict with 'allowed' (bool), 'reason' (str if not allowed),
         and 'duplicate' (bool if same search done today)
     """
-    data = _get_usage()
+    with _usage_lock():
+        data = _get_usage()
     from app.core.config import settings
     monthly_limit = settings.ADZUNA_MONTHLY_LIMIT
 
@@ -108,23 +125,24 @@ def can_search(keywords: str, provider: str = "adzuna") -> Dict[str, Any]:
 
 def record_search(keywords: str, provider: str = "adzuna", results_count: int = 0) -> None:
     """Record a successful API call."""
-    data = _get_usage()
-    today = date.today().isoformat()
+    with _usage_lock():
+        data = _get_usage()
+        today = date.today().isoformat()
 
-    # Normalize
-    search_key = f"{provider}:{keywords.lower().strip()}"
+        # Normalize
+        search_key = f"{provider}:{keywords.lower().strip()}"
 
-    # Increment monthly counter
-    data["monthly_calls"] = data.get("monthly_calls", 0) + 1
+        # Increment monthly counter
+        data["monthly_calls"] = data.get("monthly_calls", 0) + 1
 
-    # Record daily search
-    if "daily_searches" not in data:
-        data["daily_searches"] = {}
-    data["daily_searches"][search_key] = {
-        "timestamp": datetime.now().isoformat(),
-        "results": results_count,
-    }
+        # Record daily search
+        if "daily_searches" not in data:
+            data["daily_searches"] = {}
+        data["daily_searches"][search_key] = {
+            "timestamp": datetime.now().isoformat(),
+            "results": results_count,
+        }
 
-    data["today"] = today
-    _save_usage(data)
+        data["today"] = today
+        _save_usage(data)
     logger.info(f"Recorded API call: {provider} '{keywords}' -> {results_count} results (monthly total: {data['monthly_calls']})")

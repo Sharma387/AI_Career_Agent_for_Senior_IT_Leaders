@@ -58,8 +58,6 @@ def _parse_resume_text(text: str) -> dict:
         
         return None
 
-    import re as _re
-    
     for line in lines:
         lower = line.lower().strip()
 
@@ -82,7 +80,7 @@ def _parse_resume_text(text: str) -> dict:
             is_job_title = False
             if "|" in line or "—" in line or "–" in line:
                 # Check if it looks like: "Job Title | Company | Dates"
-                parts = _re.split(r'\s*[|—–]\s*', line)
+                parts = re.split(r'\s*[|—–]\s*', line)
                 if len(parts) >= 2:
                     is_job_title = True
             elif any(title_keyword in lower for title_keyword in ["cto", "director", "manager", "engineer", "architect", "lead", "head", "vp ", "principal", "senior"]):
@@ -151,14 +149,13 @@ def _parse_resume_text(text: str) -> dict:
         
         elif current_section == "interests":
             # Interests are typically 2-4 short items. Stop at job-like content.
-            import re as _re
             if len(sections["interests"]) >= 5:
                 # Too many — likely leaked into experience
                 current_section = "experience"
                 if current_item:
                     sections["experience"].append(current_item)
                 current_item = {"title": line, "company": "", "dates": "", "bullets": [], "description": ""}
-            elif _re.search(r'\d{2}/\d{4}|\d{4}\s*[-–]\s*\d{4}|\d{4}\s*[-–]\s*present', line, _re.IGNORECASE):
+            elif re.search(r'\d{2}/\d{4}|\d{4}\s*[-–]\s*\d{4}|\d{4}\s*[-–]\s*present', line, re.IGNORECASE):
                 current_section = "experience"
                 if current_item:
                     sections["experience"].append(current_item)
@@ -168,17 +165,17 @@ def _parse_resume_text(text: str) -> dict:
                 if current_item:
                     sections["experience"].append(current_item)
                 current_item = {"title": line, "company": "", "dates": "", "bullets": [], "description": ""}
-            elif _re.match(r'^(project manager|senior|lead|director|analyst|engineer|developer|programmer|consultant|manager)\b', line, _re.IGNORECASE):
+            elif re.match(r'^(project manager|senior|lead|director|analyst|engineer|developer|programmer|consultant|manager)\b', line, re.IGNORECASE):
                 current_section = "experience"
                 if current_item:
                     sections["experience"].append(current_item)
                 current_item = {"title": line, "company": "", "dates": "", "bullets": [], "description": ""}
-            elif _re.search(r'\b(ltd|inc|pty|limited|technologies|services|consulting|solutions|group|corp)\b', line, _re.IGNORECASE):
+            elif re.search(r'\b(ltd|inc|pty|limited|technologies|services|consulting|solutions|group|corp)\b', line, re.IGNORECASE):
                 current_section = "experience"
                 if current_item:
                     sections["experience"].append(current_item)
                 current_item = {"title": line, "company": "", "dates": "", "bullets": [], "description": ""}
-            elif _re.match(r'^(achievements|tasks|responsibilities)', line, _re.IGNORECASE):
+            elif re.match(r'^(achievements|tasks|responsibilities)', line, re.IGNORECASE):
                 current_section = "experience"
                 current_item = None
             elif line and len(line) < 80:
@@ -216,15 +213,16 @@ def _parse_cover_letter_text(text: str) -> dict:
 
 def render_resume_html(profile_data: dict, job_data: dict = None) -> str:
     """Render resume as styled HTML using template."""
+    import re as _re
     env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)))
     template = env.get_template("resume.html")
 
     resume = _parse_resume_text(profile_data.get("resume_text", ""))
 
     # Use v1.0 work_experience if available (richer structured data)
-    v1_schema = profile_data.get("parsed_resume_v1") or {}
-    v1_resume = v1_schema.get("resume", {}) if v1_schema else {}
-    v1_experience = v1_resume.get("work_experience", [])
+    v1_schema = profile_data.get("parsedresume_v1") or {}
+    v1resume = v1_schema.get("resume", {}) if v1_schema else {}
+    v1_experience = v1resume.get("work_experience", [])
 
     if v1_experience:
         # Map v1.0 experience to template-friendly format
@@ -237,12 +235,16 @@ def render_resume_html(profile_data: dict, job_data: dict = None) -> str:
             ]
             responsibilities = [r for r in exp.get("responsibilities", []) if r]
             bullets = achievements + responsibilities
+            # Strip leading bullet characters since HTML template adds its own
+            bullets = [_strip_bullet_chars(b) for b in bullets]
             start = exp.get("start_date", "")
             end = exp.get("end_date", "")
             dates = f"{start} – {end}" if start or end else ""
+            # Don't show company_about - it's often jumbled from PDF extraction
+            # OpenResume style: just company name and job title
             experience.append({
                 "company": exp.get("company", ""),
-                "company_about": exp.get("company_industry", ""),
+                "company_about": "",
                 "title": exp.get("role_title", ""),
                 "dates": dates,
                 "location": exp.get("location", ""),
@@ -251,9 +253,13 @@ def render_resume_html(profile_data: dict, job_data: dict = None) -> str:
             })
     else:
         experience = resume["experience"]
+        # Also strip bullets from fallback experience
+        for exp in experience:
+            if "bullets" in exp and isinstance(exp["bullets"], list):
+                exp["bullets"] = [_strip_bullet_chars(b) for b in exp["bullets"]]
 
     # Use v1.0 education if available
-    v1_education = v1_resume.get("education", [])
+    v1_education = v1resume.get("education", [])
     if v1_education:
         education = [
             {
@@ -266,6 +272,19 @@ def render_resume_html(profile_data: dict, job_data: dict = None) -> str:
     else:
         education = resume["education"]
 
+    # Clean summary - remove header info (name, phone, email, LinkedIn)
+    summary = profile_data.get("summary") or resume["summary"]
+    summary = _clean_summary_for_render(summary, profile_data)
+
+    # Clean skills - ensure proper format
+    skills = profile_data.get("skills") or resume["skills"]
+    skills = _clean_skills_for_render(skills)
+
+    # Clean PAGE BREAK markers from resume text
+    raw_text = profile_data.get("resume_text", "")
+    if raw_text:
+        raw_text = raw_text.replace("--- PAGE BREAK ---", "").replace("PAGE BREAK", "")
+
     context = {
         "candidate_name": profile_data.get("full_name", "Candidate"),
         "headline": profile_data.get("headline", ""),
@@ -273,9 +292,9 @@ def render_resume_html(profile_data: dict, job_data: dict = None) -> str:
         "phone": profile_data.get("phone", ""),
         "location": profile_data.get("location", ""),
         "linkedin": profile_data.get("linkedin", ""),
-        "summary": profile_data.get("summary") or resume["summary"],
+        "summary": summary,
         "experience": experience,
-        "skills": profile_data.get("skills") or resume["skills"],
+        "skills": skills,
         "education": education,
         "certifications": profile_data.get("certifications", []) or resume["certifications"],
     }
@@ -284,6 +303,156 @@ def render_resume_html(profile_data: dict, job_data: dict = None) -> str:
         context["headline"] = job_data.get("target_role", context.get("headline", ""))
 
     return template.render(**context)
+
+
+def _strip_bullet_chars(text: str) -> str:
+    """Remove leading bullet characters from text since HTML template adds its own."""
+    import re
+    if not text:
+        return text
+    # Remove common bullet characters at the start of the string
+    text = re.sub(r'^[\s]*[•●○▪▫\-\—\–\►▸▹◆◇★☆■□●»›]+\s*', '', text)
+    return text.strip()
+
+
+def _clean_summary_for_render(summary: str, profile_data: dict) -> str:
+    """Clean summary before rendering - remove header info that may have been included."""
+    import re
+    if not summary:
+        return summary
+
+    cleaned = summary
+
+    # Remove name at start
+    full_name = profile_data.get("full_name", "")
+    if full_name and cleaned.upper().startswith(full_name.upper()):
+        cleaned = cleaned[len(full_name):].strip()
+
+    # Remove pipe-separated contact info (location | phone | email | linkedin)
+    if '|' in cleaned:
+        parts = [p.strip() for p in cleaned.split('|')]
+        found_summary = False
+
+        for part in parts:
+            # Check if this is pure contact info
+            is_pure_contact = (
+                re.match(r'^[\d+\-\s()]+$', part) or  # phone only
+                re.match(r'^[\w.-]+@[\w.-]+$', part) or  # email only
+                re.match(r'^linkedin\.com/in/[\w-]+$', part) or  # LinkedIn only
+                re.match(r'^https?://linkedin\.com/in/[\w-]+$', part)  # LinkedIn URL only
+            )
+
+            if is_pure_contact:
+                continue
+
+            # This part may contain summary text (possibly mixed with location/linkedin)
+            # Strip known contact patterns from it
+            remainder = part
+            remainder = re.sub(r'linkedin\.com/in/[\w-]+', '', remainder).strip()
+            remainder = re.sub(r'https?://?linkedin\.com/in/[\w-]+', '', remainder).strip()
+            remainder = re.sub(r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}', '', remainder).strip()
+            remainder = re.sub(r'[\w.-]+@[\w.-]+\.[\w]+', '', remainder).strip()
+            # Remove location (City, Country)
+            remainder = re.sub(r'^[A-Z][a-zA-Z\s/]+,\s*[A-Z][a-zA-Z\s]+', '', remainder).strip()
+
+            if len(remainder) > 30:
+                cleaned = remainder
+                found_summary = True
+                break
+
+        if not found_summary:
+            # Fallback: take the longest part
+            longest = max(parts, key=len)
+            if len(longest) > 30:
+                cleaned = longest
+
+    # Remove remaining location (City, Country) at start
+    cleaned = re.sub(r'^[A-Z][a-zA-Z\s]+,\s*[A-Z][a-zA-Z\s]+', '', cleaned).strip()
+
+    # Remove remaining LinkedIn URLs
+    cleaned = re.sub(r'linkedin\.com/in/[\w-]+', '', cleaned).strip()
+    cleaned = re.sub(r'https?://?linkedin\.com/in/[\w-]+', '', cleaned).strip()
+
+    # Remove phone numbers (require full pattern)
+    cleaned = re.sub(r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}', '', cleaned).strip()
+
+    # Remove email
+    cleaned = re.sub(r'[\w.-]+@[\w.-]+\.[\w]+', '', cleaned).strip()
+
+    # Clean up whitespace and special chars
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    cleaned = cleaned.strip('-.| /')
+
+    # Truncate at skills section markers (skills content leaking into summary)
+    skills_markers = [
+        r'\bCORE COMPETENCIES',
+        r'\bKEY SKILLS',
+        r'\bSKILLS\b',
+        r'\bTECHNICAL SKILLS',
+        r'\bCOMPETENCIES',
+        r'\b●\s',  # Bullet point followed by space (skills list format)
+    ]
+    for marker in skills_markers:
+        match = re.search(marker, cleaned, re.IGNORECASE)
+        if match:
+            cleaned = cleaned[:match.start()].strip()
+            break
+
+    # Remove trailing incomplete sentences
+    cleaned = re.sub(r'[,;:\-–—]\s*$', '', cleaned).strip()
+
+    # If cleanup removed too much, return original
+    if len(cleaned) < 20:
+        return summary
+
+    return cleaned
+
+
+def _clean_skills_for_render(skills) -> dict:
+    """Ensure skills are properly formatted as a categorized dict."""
+    if not skills:
+        return {}
+
+    if isinstance(skills, list):
+        # Convert flat list to categorized dict
+        return {"Skills": skills}
+
+    if isinstance(skills, dict):
+        # Clean up category keys and ensure lists
+        cleaned = {}
+        for key, value in skills.items():
+            clean_key = key.replace('_', ' ').title() if key.islower() else key
+            if isinstance(value, list):
+                cleaned[clean_key] = [str(v) for v in value if v]
+            elif isinstance(value, str) and value:
+                cleaned[clean_key] = [value]
+        return cleaned
+
+    return {}
+
+
+def generate_resume_pdf(profile_data: dict, job_data: dict = None) -> bytes:
+    """Generate PDF resume from HTML using xhtml2pdf."""
+    html_content = render_resume_html(profile_data, job_data)
+
+    try:
+        from xhtml2pdf import pisa
+        from io import BytesIO
+
+        pdf_buffer = BytesIO()
+        pisa_status = pisa.CreatePDF(html_content, dest=pdf_buffer)
+
+        if pisa_status.err:
+            raise RuntimeError(f"xhtml2pdf conversion failed with {pisa_status.err} errors")
+
+        return pdf_buffer.getvalue()
+    except ImportError:
+        raise RuntimeError(
+            "xhtml2pdf is required for PDF generation. "
+            "Install it with: pip install xhtml2pdf"
+        )
+    except Exception as e:
+        raise RuntimeError(f"PDF generation failed: {e}")
 
 
 def render_cover_letter_html(profile_data: dict, job_data: dict, cover_letter_text: str) -> str:
@@ -298,7 +467,7 @@ def render_cover_letter_html(profile_data: dict, job_data: dict, cover_letter_te
         "email": profile_data.get("email", ""),
         "phone": profile_data.get("phone", ""),
         "location": profile_data.get("location", ""),
-        "date": datetime.now().strftime("%d %B %Y"),
+        "date": datetime.utcnow().strftime("%d %B %Y"),
         "company_name": job_data.get("company", "the company"),
         "recipient_name": job_data.get("recipient_name", ""),
         "recipient_title": job_data.get("recipient_title", ""),
@@ -417,10 +586,9 @@ def _add_overview_to_cell(cell, text: str, doc):
 
 
 def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
-    """Generate a clean professional DOCX resume matching the HTML template style."""
+    """Generate a professional executive DOCX resume matching the gold standard template."""
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
-    from docx.shared import Pt as _Pt
 
     doc = Document()
 
@@ -448,10 +616,10 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
     certifications = profile_data.get("certifications", [])
 
     # Use v1.0 structured data for experience & education if available
-    v1_schema  = profile_data.get("parsed_resume_v1") or {}
-    v1_resume  = v1_schema.get("resume", {}) if v1_schema else {}
-    v1_exp     = v1_resume.get("work_experience", [])
-    v1_edu     = v1_resume.get("education", [])
+    v1_schema  = profile_data.get("parsedresume_v1") or {}
+    v1resume  = v1_schema.get("resume", {}) if v1_schema else {}
+    v1_exp     = v1resume.get("work_experience", [])
+    v1_edu     = v1resume.get("education", [])
 
     if v1_exp:
         experience = []
@@ -461,13 +629,17 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
                 for a in exp.get("achievements", []) if a
             ]
             responsibilities = [r for r in exp.get("responsibilities", []) if r]
+            # Achievements first, then responsibilities
             bullets = achievements + responsibilities
+            # Strip bullet characters
+            bullets = [_strip_bullet_chars(b) for b in bullets]
+            # Limit to 5 bullets max
+            bullets = bullets[:5]
             start = exp.get("start_date", "")
             end   = exp.get("end_date", "")
             dates = f"{start} – {end}" if (start or end) else ""
             experience.append({
                 "company":       exp.get("company", ""),
-                "company_about": exp.get("company_industry", ""),
                 "title":         exp.get("role_title", ""),
                 "dates":         dates,
                 "location":      exp.get("location", ""),
@@ -479,7 +651,9 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
 
     if v1_edu:
         education = [
-            {"degree": e.get("degree",""), "institution": e.get("institution",""), "year": e.get("end_year", e.get("year",""))}
+            {"degree": e.get("degree",""), "institution": e.get("institution",""),
+             "location": e.get("location",""), "year": e.get("end_year", e.get("year","")),
+             "details": e.get("details", [])}
             for e in v1_edu
         ]
     else:
@@ -508,21 +682,7 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
         pPr.append(pBdr)
         return p
 
-    def set_cell_no_borders(cell):
-        """Make a table cell have no visible borders."""
-        tc   = cell._tc
-        tcPr = tc.get_or_add_tcPr()
-        tcBorders = OxmlElement('w:tcBorders')
-        for side in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
-            el = OxmlElement(f'w:{side}')
-            el.set(qn('w:val'),   'none')
-            el.set(qn('w:sz'),    '0')
-            el.set(qn('w:space'), '0')
-            el.set(qn('w:color'), 'auto')
-            tcBorders.append(el)
-        tcPr.append(tcBorders)
-
-    # ── NAME ─────────────────────────────────────────────────────────────────
+    # ── 1. FULL NAME ────────────────────────────────────────────────────────
     p = doc.add_paragraph()
     p.paragraph_format.space_after = Pt(2)
     run = p.add_run(name)
@@ -530,6 +690,7 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
     run.font.size = Pt(22)
     run.font.color.rgb = NAVY
 
+    # ── 2. PROFESSIONAL TITLE ───────────────────────────────────────────────
     if headline:
         p = doc.add_paragraph()
         p.paragraph_format.space_after = Pt(4)
@@ -538,7 +699,7 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
         run.font.color.rgb = NAVY
         run.italic = True
 
-    # Contact: location | phone | email | linkedin
+    # ── 3. CONTACT INFORMATION ──────────────────────────────────────────────
     contact_parts = [x for x in [location, phone, email, linkedin] if x]
     if contact_parts:
         p = doc.add_paragraph(" | ".join(contact_parts))
@@ -547,150 +708,154 @@ def generate_resume_docx(profile_data: dict, job_data: dict = None) -> bytes:
             r.font.size = Pt(9.5)
             r.font.color.rgb = DARK
 
-    # ── SUMMARY ──────────────────────────────────────────────────────────────
+    # ── 4. PROFESSIONAL SUMMARY ─────────────────────────────────────────────
     if summary_text:
-        add_section_heading("Summary")
+        add_section_heading("Professional Summary")
         p = doc.add_paragraph(summary_text)
         p.paragraph_format.space_after = Pt(4)
         for r in p.runs:
             r.font.size = Pt(10.5)
 
-    # ── SKILLS — 2-column borderless table ───────────────────────────────────
+    # ── 5. KEY SKILLS — bold category format ────────────────────────────────
     if skills_data and isinstance(skills_data, dict):
         categories = [(cat, lst) for cat, lst in skills_data.items() if lst]
         if categories:
             add_section_heading("Key Skills")
-            # Pair up categories into rows of 2
-            rows_data = [categories[i:i+2] for i in range(0, len(categories), 2)]
-            tbl = doc.add_table(rows=len(rows_data), cols=2)
-            tbl.style = 'Table Grid'
-            # Remove all table-level borders via XML
-            tblPr = tbl._tbl.find(qn('w:tblPr'))
-            if tblPr is None:
-                tblPr = OxmlElement('w:tblPr')
-                tbl._tbl.insert(0, tblPr)
-            tblBorders = OxmlElement('w:tblBorders')
-            for side in ('top','left','bottom','right','insideH','insideV'):
-                el = OxmlElement(f'w:{side}')
-                el.set(qn('w:val'),   'none')
-                el.set(qn('w:sz'),    '0')
-                el.set(qn('w:space'), '0')
-                el.set(qn('w:color'), 'auto')
-                tblBorders.append(el)
-            tblPr.append(tblBorders)
-
-            for r_idx, row_cats in enumerate(rows_data):
-                row = tbl.rows[r_idx]
-                for c_idx, (cat, skill_list) in enumerate(row_cats):
-                    cell = row.cells[c_idx]
-                    set_cell_no_borders(cell)
-                    # Category heading
-                    p = cell.paragraphs[0]
-                    p.clear()
-                    run = p.add_run(cat)
-                    run.bold = True
-                    run.font.size = Pt(10)
-                    run.font.color.rgb = NAVY
+            for cat, skill_list in categories:
+                items = skill_list if isinstance(skill_list, list) else [str(skill_list)]
+                desc = ", ".join(s for s in items if s)
+                if desc:
+                    p = doc.add_paragraph()
                     p.paragraph_format.space_after = Pt(2)
-                    # Skill bullets
-                    items = skill_list if isinstance(skill_list, list) else [str(skill_list)]
-                    for skill in items:
-                        if skill:
-                            bp = cell.add_paragraph(f"• {skill}")
-                            bp.paragraph_format.left_indent = Cm(0.3)
-                            bp.paragraph_format.space_after = Pt(1)
-                            for r in bp.runs:
-                                r.font.size = Pt(10.5)
-                # Fill empty cell if odd number of categories
-                if len(row_cats) == 1:
-                    set_cell_no_borders(row.cells[1])
+                    # Bold category name
+                    run = p.add_run(f"{cat}: ")
+                    run.bold = True
+                    run.font.size = Pt(10.5)
+                    # Normal skills list
+                    run = p.add_run(desc)
+                    run.font.size = Pt(10.5)
 
-    # ── WORK EXPERIENCE ──────────────────────────────────────────────────────
+    # ── 6. WORK EXPERIENCE ──────────────────────────────────────────────────
     if experience:
         add_section_heading("Work Experience")
         for exp in experience:
             company      = exp.get("company", "")
-            company_about = exp.get("company_about", "") or exp.get("description", "")
             dates        = exp.get("dates", "")
             exp_loc      = exp.get("location", "")
             title        = exp.get("title", "")
             bullets      = exp.get("bullets", [])
 
-            # Company name — large navy bold
+            # Company Name — bold
             if company:
                 p = doc.add_paragraph()
                 p.paragraph_format.space_before = Pt(10)
                 p.paragraph_format.space_after  = Pt(1)
                 run = p.add_run(company)
                 run.bold = True
-                run.font.size = Pt(12)
-                run.font.color.rgb = NAVY
-
-            # About company — small italic grey
-            if company_about:
-                p = doc.add_paragraph(company_about)
-                p.paragraph_format.space_after = Pt(2)
-                for r in p.runs:
-                    r.font.size = Pt(9.5)
-                    r.font.color.rgb = GREY
-                    r.italic = True
-
-            # Dates | Location
-            meta = " | ".join(x for x in [dates, exp_loc] if x)
-            if meta:
-                p = doc.add_paragraph(meta)
-                p.paragraph_format.space_after = Pt(3)
-                for r in p.runs:
-                    r.font.size = Pt(9.5)
-                    r.font.color.rgb = GREY
-
-            # Role title — bold dark
-            if title:
-                p = doc.add_paragraph()
-                p.paragraph_format.space_after = Pt(3)
-                run = p.add_run(title)
-                run.bold = True
                 run.font.size = Pt(11)
                 run.font.color.rgb = DARK
 
-            # Achievement/responsibility bullets
+            # Job Title — bold
+            if title:
+                p = doc.add_paragraph()
+                p.paragraph_format.space_after  = Pt(1)
+                run = p.add_run(title)
+                run.bold = True
+                run.font.size = Pt(10.5)
+
+            # Location • Dates — grey
+            meta = " • ".join(x for x in [exp_loc, dates] if x)
+            if meta:
+                p = doc.add_paragraph(meta)
+                p.paragraph_format.space_after = Pt(3)
+                for r in p.runs:
+                    r.font.size = Pt(9.5)
+                    r.font.color.rgb = GREY
+
+            # Achievement bullets with • symbol
             for bullet in bullets:
                 if bullet:
-                    p = doc.add_paragraph(style='List Bullet')
+                    p = doc.add_paragraph()
                     p.paragraph_format.left_indent = Cm(0.5)
                     p.paragraph_format.space_after = Pt(2)
-                    run = p.add_run(bullet)
+                    p.paragraph_format.first_line_indent = Cm(-0.3)
+                    run = p.add_run(f"• {bullet}")
                     run.font.size = Pt(10.5)
 
-    # ── EDUCATION ────────────────────────────────────────────────────────────
+    # ── 7. EDUCATION ────────────────────────────────────────────────────────
     if education:
         add_section_heading("Education")
         for edu in education:
-            p = doc.add_paragraph()
-            p.paragraph_format.space_before = Pt(4)
-            p.paragraph_format.space_after  = Pt(1)
-            run = p.add_run(edu.get("degree", ""))
-            run.bold = True
-            run.font.size = Pt(11)
+            degree = edu.get("degree", "")
+            institution = edu.get("institution", "")
+            edu_location = edu.get("location", "")
+            year = edu.get("year", "")
+            details = edu.get("details", [])
 
-            meta = " • ".join(x for x in [edu.get("institution",""), edu.get("year","")] if x)
-            if meta:
-                p = doc.add_paragraph(meta)
-                p.paragraph_format.space_after = Pt(2)
+            # Degree — bold
+            if degree:
+                p = doc.add_paragraph()
+                p.paragraph_format.space_before = Pt(4)
+                p.paragraph_format.space_after  = Pt(1)
+                run = p.add_run(degree)
+                run.bold = True
+                run.font.size = Pt(11)
+
+            # Institution
+            if institution:
+                p = doc.add_paragraph(institution)
+                p.paragraph_format.space_after = Pt(1)
                 for r in p.runs:
                     r.font.size = Pt(10)
+
+            # Location • Dates
+            edu_meta = " • ".join(x for x in [edu_location, year] if x)
+            if edu_meta:
+                p = doc.add_paragraph(edu_meta)
+                p.paragraph_format.space_after = Pt(2)
+                for r in p.runs:
+                    r.font.size = Pt(9.5)
                     r.font.color.rgb = GREY
 
-    # ── CERTIFICATIONS ───────────────────────────────────────────────────────
+            # Education details/bullets
+            for detail in details:
+                if detail:
+                    # Strip bullet characters
+                    clean_detail = _strip_bullet_chars(detail)
+                    p = doc.add_paragraph()
+                    p.paragraph_format.left_indent = Cm(0.5)
+                    p.paragraph_format.space_after = Pt(2)
+                    p.paragraph_format.first_line_indent = Cm(-0.3)
+                    run = p.add_run(f"• {clean_detail}")
+                    run.font.size = Pt(10.5)
+
+    # ── 8. PROFESSIONAL AWARDS ──────────────────────────────────────────────
+    # Check if there are awards in the raw text
+    raw_text = profile_data.get("resume_text", "")
+    if "AWARD" in raw_text.upper() or "RECOGNITION" in raw_text.upper():
+        add_section_heading("Professional Awards & Recognition")
+        # Extract awards from raw text
+        award_pattern = r'(?:●|•|-)\s*(.*?(?:Award|Recognition|Honor).*?)(?:\n|$)'
+        awards = re.findall(award_pattern, raw_text, re.IGNORECASE)
+        for award in awards[:5]:  # Limit to 5 awards
+            if award:
+                p = doc.add_paragraph()
+                p.paragraph_format.left_indent = Cm(0.5)
+                p.paragraph_format.space_after = Pt(2)
+                run = p.add_run(f"• {award.strip()}")
+                run.font.size = Pt(10.5)
+
+    # ── 9. CERTIFICATIONS ───────────────────────────────────────────────────
     if certifications:
         add_section_heading("Certifications")
         for cert in certifications:
             cert_name = cert.get("name","") if isinstance(cert, dict) else str(cert)
             issuer    = cert.get("issuer","") if isinstance(cert, dict) else ""
             text      = f"{cert_name} — {issuer}" if issuer else cert_name
-            p = doc.add_paragraph(style='List Bullet')
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Cm(0.5)
             p.paragraph_format.space_after = Pt(2)
-            run = p.add_run(text)
+            run = p.add_run(f"• {text}")
             run.font.size = Pt(10.5)
 
     buf = io.BytesIO()
@@ -708,7 +873,7 @@ def generate_cover_letter_docx(profile_data: dict, job_data: dict, cover_letter_
     email = profile_data.get("email", "")
     phone = profile_data.get("phone", "")
     location = profile_data.get("location", "")
-    date_str = datetime.now().strftime("%d %B %Y")
+    date_str = datetime.utcnow().strftime("%d %B %Y")
     company = job_data.get("company", "")
     recipient_name = job_data.get("recipient_name", "Hiring Manager")
     job_title = job_data.get("title", job_data.get("target_role", ""))
@@ -832,8 +997,8 @@ def generate_cover_letter_docx(profile_data: dict, job_data: dict, cover_letter_
 
             if dear_idx is not None:
                 # Remove paragraphs between dear and sign-off
-                indices_to_remove = list(range(dear_idx + 1, sign_off_idx))
-                for idx in sorted(indices_to_remove, reverse=True):
+                indices_toremove = list(range(dear_idx + 1, sign_off_idx))
+                for idx in sorted(indices_toremove, reverse=True):
                     if idx < len(doc.paragraphs):
                         p_element = doc.paragraphs[idx]._element
                         p_element.getparent().remove(p_element)

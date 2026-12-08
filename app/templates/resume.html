@@ -366,6 +366,13 @@
         {% if edu.institution and edu.year %} &bull; {% endif %}
         {% if edu.year %}{{ edu.year }}{% endif %}
       </div>
+      {% if edu.details %}
+      <ul class="skills-list">
+        {% for detail in edu.details %}
+        <li>{{ detail.replace('●', '').replace('•', '').replace('▪', '').strip() }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
     </div>
     {% endfor %}
   </div>
@@ -377,7 +384,11 @@
     <div class="section-title">Certifications</div>
     <ul class="cert-list">
       {% for cert in certifications %}
+      {% if cert is mapping %}
       <li>{{ cert.name }}{% if cert.issuer %} — {{ cert.issuer }}{% endif %}</li>
+      {% else %}
+      <li>{{ cert }}</li>
+      {% endif %}
       {% endfor %}
     </ul>
   </div>

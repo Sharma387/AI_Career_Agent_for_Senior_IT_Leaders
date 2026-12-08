@@ -255,17 +255,100 @@ class CareerRAG:
                     }
                 ))
 
+        # Personal info chunk — name, contact details, headline
+        v1_pi = v1_resume.get("personal_info", {})
+        if isinstance(v1_pi, dict):
+            pi_parts = []
+            if v1_pi.get("full_name"):
+                pi_parts.append(f"Full Name: {v1_pi['full_name']}")
+            if v1_pi.get("headline"):
+                pi_parts.append(f"Title: {v1_pi['headline']}")
+            if v1_pi.get("email"):
+                pi_parts.append(f"Email: {v1_pi['email']}")
+            if v1_pi.get("phone"):
+                pi_parts.append(f"Phone: {v1_pi['phone']}")
+            loc = v1_pi.get("location", {})
+            if isinstance(loc, dict):
+                loc_parts = [p for p in [loc.get("city", ""), loc.get("state", ""), loc.get("country", "")] if p]
+                if loc_parts:
+                    pi_parts.append(f"Location: {', '.join(loc_parts)}")
+            if v1_pi.get("linkedin"):
+                pi_parts.append(f"LinkedIn: {v1_pi['linkedin']}")
+            if v1_pi.get("github"):
+                pi_parts.append(f"GitHub: {v1_pi['github']}")
+            if v1_pi.get("portfolio"):
+                pi_parts.append(f"Portfolio: {v1_pi['portfolio']}")
+            if pi_parts:
+                docs.append(Document(
+                    page_content="\n".join(pi_parts),
+                    metadata={
+                        "candidate_id": candidate_id,
+                        "section": "personal_info",
+                        "title": "Personal Information",
+                    }
+                ))
+
+        # Professional summary chunk
+        v1_ps = v1_resume.get("professional_summary", {})
+        if isinstance(v1_ps, dict) and v1_ps.get("summary_text"):
+            ps_parts = [f"Professional Summary: {v1_ps['summary_text']}"]
+            if v1_ps.get("years_experience"):
+                ps_parts.append(f"Years of Experience: {v1_ps['years_experience']}")
+            if v1_ps.get("seniority_level"):
+                ps_parts.append(f"Seniority Level: {v1_ps['seniority_level']}")
+            if v1_ps.get("industries"):
+                ps_parts.append(f"Industries: {', '.join(v1_ps['industries'])}")
+            docs.append(Document(
+                page_content="\n".join(ps_parts),
+                metadata={
+                    "candidate_id": candidate_id,
+                    "section": "professional_summary",
+                    "title": "Professional Summary",
+                }
+            ))
+
+        # Education chunks
+        v1_education = v1_resume.get("education", [])
+        if v1_education:
+            for edu in v1_education:
+                if not isinstance(edu, dict):
+                    continue
+                inst = edu.get("institution", "")
+                degree = edu.get("degree", "")
+                field = edu.get("field_of_study", "")
+                text = (
+                    f"Institution: {inst}\n"
+                    f"Degree: {degree}\n"
+                    f"Field of Study: {field}\n"
+                    f"Start Year: {edu.get('start_year', '')}\n"
+                    f"End Year: {edu.get('end_year', '')}\n"
+                    f"Achievements: {'; '.join(edu.get('achievements', []))}"
+                )
+                if text.strip():
+                    docs.append(Document(
+                        page_content=text,
+                        metadata={
+                            "candidate_id": candidate_id,
+                            "section": "education",
+                            "title": f"{degree} at {inst}" if degree and inst else inst or degree,
+                        }
+                    ))
+
         if docs:
             self.client.add_documents(documents=docs)
 
-    def ingest_profile(self, profile_data: dict):
+    def ingest_profile(self, profile_data: dict, profile_id: int | None = None):
         """Legacy ingestion method — creates one big set of chunks."""
         docs = []
+        candidate_id = str(profile_id) if profile_id else None
 
         if profile_data.get("resume_text"):
             chunks = self.splitter.split_text(profile_data["resume_text"])
+            meta = {"type": "resume"}
+            if candidate_id:
+                meta["candidate_id"] = candidate_id
             for chunk in chunks:
-                docs.append(Document(page_content=chunk, metadata={"type": "resume"}))
+                docs.append(Document(page_content=chunk, metadata=dict(meta)))
 
         for project in profile_data.get("projects", []):
             text = (
@@ -277,8 +360,11 @@ class CareerRAG:
                 f"STAR Stories: {project.get('star_stories', '')}"
             )
             chunks = self.splitter.split_text(text)
+            meta = {"type": "project"}
+            if candidate_id:
+                meta["candidate_id"] = candidate_id
             for chunk in chunks:
-                docs.append(Document(page_content=chunk, metadata={"type": "project"}))
+                docs.append(Document(page_content=chunk, metadata=dict(meta)))
 
         for skill in profile_data.get("skills", []):
             text = (
@@ -287,7 +373,10 @@ class CareerRAG:
                 f"Level: {skill.get('level', '')}\n"
                 f"Years: {skill.get('years_experience', '')}"
             )
-            docs.append(Document(page_content=text, metadata={"type": "skill"}))
+            meta = {"type": "skill"}
+            if candidate_id:
+                meta["candidate_id"] = candidate_id
+            docs.append(Document(page_content=text, metadata=meta))
 
         for cert in profile_data.get("certifications", []):
             text = (
@@ -296,7 +385,10 @@ class CareerRAG:
                 f"Date: {cert.get('date_obtained', '')}\n"
                 f"Expiry: {cert.get('expiry_date', '')}"
             )
-            docs.append(Document(page_content=text, metadata={"type": "cert"}))
+            meta = {"type": "cert"}
+            if candidate_id:
+                meta["candidate_id"] = candidate_id
+            docs.append(Document(page_content=text, metadata=meta))
 
         if docs:
             self.client.add_documents(documents=docs)
@@ -312,7 +404,10 @@ class CareerRAG:
             for doc, meta in zip(results["documents"], results["metadatas"])
         ]
 
-    def clear(self):
-        ids = self.client._collection.get()["ids"]
+    def clear(self, profile_id: int | None = None):
+        if profile_id is not None:
+            ids = self.client._collection.get(where={"candidate_id": str(profile_id)})["ids"]
+        else:
+            ids = self.client._collection.get()["ids"]
         if ids:
             self.client._collection.delete(ids=ids)

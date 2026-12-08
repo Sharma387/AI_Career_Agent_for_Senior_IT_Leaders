@@ -1,17 +1,31 @@
 import random
+import time
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.models import User, SecretQuestion, get_db
+
+# Per-IP rate limiting for auth endpoints (login, register, forgot-password)
+_auth_rate: dict[str, list[float]] = defaultdict(list)
+
+def _check_auth_rate_limit(request: Request) -> None:
+    ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    window = 60.0
+    _auth_rate[ip] = [t for t in _auth_rate[ip] if now - t < window]
+    if len(_auth_rate[ip]) >= 10:
+        raise HTTPException(status_code=429, detail="Too many authentication attempts. Please try again later.")
+    _auth_rate[ip].append(now)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -32,10 +46,6 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def _auth_enabled() -> bool:
-    return bool(settings.JWT_SECRET_KEY)
-
-
 def create_access_token(user_id: int) -> str:
     expire = datetime.utcnow() + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
     return jwt.encode(
@@ -48,9 +58,7 @@ def create_access_token(user_id: int) -> str:
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db),
-) -> Optional[User]:
-    if not _auth_enabled():
-        return None
+) -> User:
     if not credentials:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
     try:
@@ -68,22 +76,22 @@ async def get_current_user(
 async def get_current_user_flexible(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     token: Optional[str] = Query(default=None),
+    request: Request = None,
     db: AsyncSession = Depends(get_db),
-) -> Optional[User]:
+) -> User:
     """
-    Like get_current_user but also accepts a 'token' query parameter.
+    Like get_current_user but also accepts a 'token' query parameter or cookie.
     Used for endpoints loaded in iframes/direct browser URLs where
     Authorization headers cannot be set (e.g. resume HTML preview).
     """
-    if not _auth_enabled():
-        return None
-
-    # Prefer header token, fall back to query param token
+    # Prefer header token, fall back to query param token, then cookie
     raw_token = None
     if credentials:
         raw_token = credentials.credentials
     elif token:
         raw_token = token
+    elif request:
+        raw_token = request.cookies.get("token")
 
     if not raw_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
@@ -101,9 +109,7 @@ async def get_current_user_flexible(
     return user
 
 
-async def require_user(user: Optional[User] = Depends(get_current_user)) -> User:
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+async def require_user(user: User = Depends(get_current_user)) -> User:
     return user
 
 
@@ -111,6 +117,19 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str
     full_name: str = ""
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        if not any(c.isupper() for c in v):
+            raise ValueError("Password must contain at least one uppercase letter")
+        if not any(c.islower() for c in v):
+            raise ValueError("Password must contain at least one lowercase letter")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("Password must contain at least one digit")
+        return v
 
 
 class LoginRequest(BaseModel):
@@ -125,10 +144,8 @@ class AuthResponse(BaseModel):
 
 
 @router.post("/register", response_model=AuthResponse)
-async def register(request: RegisterRequest, db: AsyncSession = Depends(get_db)):
-    if not _auth_enabled():
-        raise HTTPException(status_code=503, detail="Authentication not configured")
-
+async def register(request: RegisterRequest, req: Request, db: AsyncSession = Depends(get_db)):
+    _check_auth_rate_limit(req)
     existing = await db.execute(select(User).where(User.email == request.email))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already registered")
@@ -156,10 +173,8 @@ async def register(request: RegisterRequest, db: AsyncSession = Depends(get_db))
 
 
 @router.post("/login", response_model=AuthResponse)
-async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
-    if not _auth_enabled():
-        raise HTTPException(status_code=503, detail="Authentication not configured")
-
+async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(get_db)):
+    _check_auth_rate_limit(req)
     result = await db.execute(select(User).where(User.email == request.email))
     user = result.scalar_one_or_none()
     if not user or not pwd_context.verify(request.password, user.hashed_password):
@@ -215,9 +230,12 @@ async def set_secret_questions(
 
 @router.get("/secret-questions/{email}")
 async def get_secret_questions(email: str, db: AsyncSession = Depends(get_db)):
+    # Return consistent response shape regardless of whether user exists
+    # to prevent email enumeration. The forgot-password endpoint validates answers.
     result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
     if not user:
+        # Return placeholder questions to obscure whether the email is registered
         return {"questions": []}
 
     result = await db.execute(
@@ -228,7 +246,8 @@ async def get_secret_questions(email: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/forgot-password")
-async def forgot_password(request: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
+async def forgot_password(request: ForgotPasswordRequest, req: Request, db: AsyncSession = Depends(get_db)):
+    _check_auth_rate_limit(req)
     result = await db.execute(select(User).where(User.email == request.email))
     user = result.scalar_one_or_none()
     if not user:

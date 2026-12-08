@@ -12,6 +12,7 @@ from app.ingestion.career_expander import CareerExpander
 from app.ingestion.resume_parser import ResumeParser
 from app.ingestion.profile_validator import validate_parsed_resume
 from app.services.document_service import render_resume_html, generate_resume_docx
+from app.generation.resume_renderer import ResumeRenderer
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ class ProfileService:
             self._parser = ResumeParser()
         return self._parser
 
-    async def upload_resume(self, file_path: str, db_session: AsyncSession, user_id: int | None = None, original_file_data: bytes | None = None, original_file_name: str | None = None, parse_model: str | None = None, parse_api_key: str | None = None) -> dict:
+    async def upload_resume(self, file_path: str, db_session: AsyncSession, user_id: int, original_file_data: bytes | None = None, original_file_name: str | None = None, parse_model: str | None = None, parse_api_key: str | None = None) -> dict:
         start_time = time.time()
 
         # Stage 1: Extract text (with OCR fallback handled internally)
@@ -59,6 +60,37 @@ class ProfileService:
 
         # Stage 4: Expand from parsed (not raw text)
         expanded = self.expander.expand_from_parsed(parsed)
+
+        # Stage 4b: Render formatted markdown resume
+        logger.info("Rendering final resume into target markdown layout...")
+        profile_data_for_render = {
+            "full_name": parsed.get("full_name") or "Unknown",
+            "email": parsed.get("email") or "",
+            "phone": parsed.get("phone") or "",
+            "location": parsed.get("location") or "",
+            "linkedin": parsed.get("linkedin") or "",
+            "headline": parsed.get("headline") or "",
+            "summary": expanded.get("summary", "") or parsed.get("summary", ""),
+            "experience": parsed.get("experience", []),
+            "education": parsed.get("education", []),
+            "skills": expanded.get("skills_by_category", {}) or parsed.get("skills", {}),
+            "certifications": parsed.get("certifications", []),
+            "detailed_projects": expanded.get("detailed_projects", []),
+            "key_achievements": expanded.get("key_achievements", []),
+            "interview_stories": expanded.get("interview_stories", []),
+        }
+        renderer = ResumeRenderer()
+        markdown_resume = renderer.render(profile_data_for_render)
+
+        # Save markdown to file
+        import os
+        safe_name = (parsed.get("full_name") or "resume").replace(" ", "_").replace("/", "_")
+        output_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "resumes")
+        os.makedirs(output_dir, exist_ok=True)
+        markdown_file_path = os.path.join(output_dir, f"{safe_name}_formatted.md")
+        with open(markdown_file_path, "w") as f:
+            f.write(markdown_resume)
+        logger.info(f"Formatted markdown saved to {markdown_file_path}")
 
         # Calculate processing time
         processing_time = time.time() - start_time
@@ -188,7 +220,17 @@ class ProfileService:
 
         # Store skills — prefer AI-parsed skills, fall back to expander
         skills_data = parsed.get("skills", {}) or expanded.get("skills_by_category", {})
-        if isinstance(skills_data, dict):
+        if isinstance(skills_data, list):
+            # Flat list from deterministic parser — store all as "General" category
+            for skill_name in skills_data:
+                if skill_name and str(skill_name).strip():
+                    skill = Skill(
+                        profile_id=profile.id,
+                        name=str(skill_name).strip(),
+                        category="General",
+                    )
+                    db_session.add(skill)
+        elif isinstance(skills_data, dict):
             for category, skills_list in skills_data.items():
                 if isinstance(skills_list, list):
                     for skill_name in skills_list:
@@ -228,9 +270,21 @@ class ProfileService:
 
         # Fall back to expander skills if v1.0 has nothing
         if not skills_for_html:
-            for category, skills_list in expanded.get("skills_by_category", {}).items():
-                if skills_list:
-                    skills_for_html[category] = skills_list
+            expanded_skills = expanded.get("skills_by_category", {})
+            if isinstance(expanded_skills, list):
+                skills_for_html = {"Skills": expanded_skills}
+            elif isinstance(expanded_skills, dict):
+                for category, skills_list in expanded_skills.items():
+                    if skills_list:
+                        skills_for_html[category] = skills_list
+
+        # Fall back to parsed skills if still empty
+        if not skills_for_html:
+            parsed_skills = parsed.get("skills", [])
+            if isinstance(parsed_skills, list):
+                skills_for_html = {"Skills": parsed_skills}
+            elif isinstance(parsed_skills, dict):
+                skills_for_html = parsed_skills
 
         nz_profile_data = {
             "full_name": name,
@@ -280,6 +334,8 @@ class ProfileService:
             "skills_count": skills_count,
             "raw_resume_text": raw_text,
             "formatted_resume_html": formatted_html,
+            "formatted_resume_markdown": markdown_resume,
+            "markdown_file_path": markdown_file_path,
         }
 
     async def get_profile(self, profile_id: int, db_session: AsyncSession, user_id: int) -> dict:
@@ -391,7 +447,7 @@ class ProfileService:
         )
         certs = certs_result.scalars().all()
 
-        self.career_rag.clear()
+        self.career_rag.clear(profile_id=profile_id)
         profile_data = {
             "resume_text": profile.raw_resume_text or "",
             "projects": [
@@ -414,7 +470,7 @@ class ProfileService:
                 for c in certs
             ],
         }
-        self.career_rag.ingest_profile(profile_data)
+        self.career_rag.ingest_profile(profile_data, profile_id=profile_id)
 
         return {
             "profile_id": profile.id,
@@ -473,7 +529,7 @@ class ProfileService:
             "skills": [],
             "certifications": [],
         }
-        self.career_rag.ingest_profile(project_for_rag)
+        self.career_rag.ingest_profile(project_for_rag, profile_id=profile_id)
 
         return {
             "project_id": project.id,

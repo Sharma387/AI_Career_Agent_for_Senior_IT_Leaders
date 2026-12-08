@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import Optional
@@ -12,11 +13,15 @@ class CacheService:
         self._redis = None
         self._memory: dict[str, str] = {}
         self._initialized = False
+        self._init_lock = asyncio.Lock()
 
     async def _init_redis(self):
         if self._initialized:
             return
-        self._initialized = True
+        async with self._init_lock:
+            if self._initialized:
+                return
+            self._initialized = True
         from app.core.config import settings
 
         if not settings.REDIS_URL:

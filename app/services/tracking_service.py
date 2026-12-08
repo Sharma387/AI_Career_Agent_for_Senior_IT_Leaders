@@ -51,7 +51,7 @@ class TrackingService:
         application = Application(
             job_id=job_id,
             profile_id=profile_id,
-            status=status,
+            status=ApplicationStatus(status) if isinstance(status, str) else status,
         )
         db_session.add(application)
         await db_session.flush()
@@ -148,18 +148,15 @@ class TrackingService:
 
     async def get_all_applications(self, profile_id: int, db_session: AsyncSession) -> list:
         result = await db_session.execute(
-            select(Application).where(Application.profile_id == profile_id).order_by(Application.date_applied.desc())
+            select(Application, JobPosting)
+            .join(JobPosting, Application.job_id == JobPosting.id)
+            .where(Application.profile_id == profile_id)
+            .order_by(Application.date_applied.desc())
         )
-        applications = result.scalars().all()
+        rows = result.all()
 
-        output = []
-        for app in applications:
-            job_result = await db_session.execute(
-                select(JobPosting).where(JobPosting.id == app.job_id)
-            )
-            job = job_result.scalar_one_or_none()
-
-            output.append({
+        return [
+            {
                 "application_id": app.id,
                 "status": app.status.value if hasattr(app.status, 'value') else str(app.status),
                 "date_applied": app.date_applied.isoformat() if app.date_applied else None,
@@ -172,9 +169,9 @@ class TrackingService:
                     "company": job.company,
                     "location": job.location or "",
                 } if job else None,
-            })
-
-        return output
+            }
+            for app, job in rows
+        ]
 
     async def get_insights(self, profile_id: int, db_session: AsyncSession) -> dict:
         application_chunks = self.application_rag.get_analytics_chunks()

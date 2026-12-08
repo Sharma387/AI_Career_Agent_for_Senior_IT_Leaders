@@ -36,7 +36,7 @@ class User(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
-    profile = relationship("CareerProfile", back_populates="user", uselist=False)
+    profile = relationship("CareerProfile", back_populates="user", uselist=False, cascade="all, delete-orphan")
     secret_questions = relationship("SecretQuestion", back_populates="user", cascade="all, delete-orphan")
 
 
@@ -56,7 +56,7 @@ class CareerProfile(Base):
     __tablename__ = "career_profiles"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True)
     full_name = Column(String(255), nullable=False)
     email = Column(String(255), nullable=True)
     phone = Column(String(50), nullable=True)

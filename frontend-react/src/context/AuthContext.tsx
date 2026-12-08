@@ -17,7 +17,13 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
+  const [token, setToken] = useState<string | null>(() => {
+    const t = localStorage.getItem('token');
+    if (t) {
+      document.cookie = `token=${t}; path=/; max-age=604800; SameSite=Lax`;
+    }
+    return t;
+  });
   const [profileId, setProfileId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -25,6 +31,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const response = await api.auth.me();
       setUser(response.data as User);
+      const t = localStorage.getItem('token');
+      if (t) {
+        document.cookie = `token=${t}; path=/; max-age=604800; SameSite=Lax`;
+      }
       try {
         const profileRes = await api.profile.getMyProfile();
         if (profileRes.data.profile) {
@@ -51,10 +61,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [token, loadUser]);
 
+  function setTokenCookie(t: string) {
+    document.cookie = `token=${t}; path=/; max-age=604800; SameSite=Lax`;
+  }
+
+  function clearTokenCookie() {
+    document.cookie = 'token=; path=/; max-age=0';
+  }
+
   const login = async (email: string, password: string) => {
     const response = await api.auth.login({ email, password });
     const newToken = response.data.access_token;
     localStorage.setItem('token', newToken);
+    setTokenCookie(newToken);
     setToken(newToken);
     await loadUser();
   };
@@ -63,12 +82,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const response = await api.auth.register({ email, password, full_name: fullName });
     const newToken = response.data.access_token;
     localStorage.setItem('token', newToken);
+    setTokenCookie(newToken);
     setToken(newToken);
     await loadUser();
   };
 
   const logout = () => {
     localStorage.removeItem('token');
+    clearTokenCookie();
     setToken(null);
     setUser(null);
     setProfileId(null);

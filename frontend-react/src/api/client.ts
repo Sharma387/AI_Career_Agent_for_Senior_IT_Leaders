@@ -41,6 +41,28 @@ client.interceptors.response.use(
   }
 );
 
+export async function downloadWithAuth(url: string, filename: string) {
+  try {
+    const response = await client.get(url, { responseType: 'blob' });
+    const blob = new Blob([response.data]);
+    const blobUrl = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.URL.revokeObjectURL(blobUrl);
+  } catch (e) {
+    console.error('Download failed:', e);
+  }
+}
+
+export async function previewWithAuth(url: string): Promise<string> {
+  const response = await client.get(url);
+  return typeof response.data === 'string' ? response.data : response.data as string;
+}
+
 export const api = {
   auth: {
     login(payload: LoginPayload) {
@@ -92,12 +114,9 @@ export const api = {
     uploadResume(file: File, model?: string, apiKey?: string) {
       const formData = new FormData();
       formData.append('file', file);
-      let url = '/api/profile/upload-resume';
-      const params = new URLSearchParams();
-      if (model) params.append('model', model);
-      if (apiKey) params.append('api_key', apiKey);
-      if (params.toString()) url += '?' + params.toString();
-      return client.post<CareerProfile>(url, formData, {
+      if (model) formData.append('model', model);
+      if (apiKey) formData.append('api_key', apiKey);
+      return client.post<CareerProfile>('/api/profile/upload-resume', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
     },
@@ -117,22 +136,19 @@ export const api = {
       return client.delete(`/api/profile/${profileId}/projects/${projectId}`);
     },
     downloadResumeHtml(profileId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `&token=${token}` : '';
-      return `/api/profile/${profileId}/resume/html?download=true${t}`;
+      return `/api/profile/${profileId}/resume/html?download=true`;
     },
     previewResumeHtml(profileId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `?token=${token}` : '';
-      return `/api/profile/${profileId}/resume/html${t}`;
+      return `/api/profile/${profileId}/resume/html`;
     },
     originalResumeUrl(profileId: number) {
       return `/api/profile/${profileId}/resume/original`;
     },
     downloadResumeDocx(profileId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `?token=${token}` : '';
-      return `/api/profile/${profileId}/resume/docx${t}`;
+      return `/api/profile/${profileId}/resume/docx`;
+    },
+    downloadResumePdf(profileId: number) {
+      return `/api/profile/${profileId}/resume/pdf`;
     },
   },
 
@@ -251,34 +267,22 @@ export const api = {
       });
     },
     downloadResumeHtml(applicationId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `&token=${token}` : '';
-      return `/api/applications/${applicationId}/resume/html?download=true${t}`;
+      return `/api/applications/${applicationId}/resume/html?download=true`;
     },
     downloadCoverLetterHtml(applicationId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `&token=${token}` : '';
-      return `/api/applications/${applicationId}/cover-letter/html?download=true${t}`;
+      return `/api/applications/${applicationId}/cover-letter/html?download=true`;
     },
     previewResumeHtml(applicationId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `?token=${token}` : '';
-      return `/api/applications/${applicationId}/resume/html${t}`;
+      return `/api/applications/${applicationId}/resume/html`;
     },
     previewCoverLetterHtml(applicationId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `?token=${token}` : '';
-      return `/api/applications/${applicationId}/cover-letter/html${t}`;
+      return `/api/applications/${applicationId}/cover-letter/html`;
     },
     downloadResumeDocx(applicationId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `?token=${token}` : '';
-      return `/api/applications/${applicationId}/resume/docx${t}`;
+      return `/api/applications/${applicationId}/resume/docx`;
     },
     downloadCoverLetterDocx(applicationId: number) {
-      const token = localStorage.getItem('token');
-      const t = token ? `?token=${token}` : '';
-      return `/api/applications/${applicationId}/cover-letter/docx${t}`;
+      return `/api/applications/${applicationId}/cover-letter/docx`;
     },
   },
 };

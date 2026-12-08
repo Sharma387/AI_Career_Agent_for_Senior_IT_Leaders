@@ -1,8 +1,9 @@
 """
-Two-pass resume parser with progress logging.
+Resume parser with progress logging.
 
-Pass 1 (FAST): Extract raw data using qwen3.5 (fast model)
-Pass 2 (OPTIONAL): Rewrite/enrich using gemma4 (high-quality model)
+Supports multiple parsing modes:
+- Deterministic: Feature scoring system (no LLM, fast & accurate)
+- LLM-based: Chunked extraction using configurable models (Ollama, Omniroute, Anthropic, etc.)
 
 Includes real-time chunk progress logging and request timing.
 """
@@ -31,7 +32,7 @@ OUTPUT: Return ONLY a JSON object. No markdown. No code blocks. Start with { end
 
 Use this structure and REPLACE the placeholder values with ACTUAL data from the resume text:
 
-{"schema_version":"1.0","resume":{"personal_info":{"full_name":"<full name from resume>","preferred_name":null,"headline":"<job title/headline>","email":"<email address>","phone":"<phone number>","location":{"city":"<city>","state":"<state or null>","country":"<country>"},"linkedin":"<linkedin url or null>","github":null},"professional_summary":{"summary_text":"<summary paragraph>","years_experience":<number or null>,"seniority_level":"<senior/mid/etc>","industries":["<industry1>"]},"core_skills":{"technical_skills":["<tech skill 1>","<tech skill 2>"],"functional_skills":["<functional skill>"],"tools_platforms":["<tool 1>","<tool 2>"],"methodologies":["<method 1>"],"domains":["<domain 1>"]},"work_experience":[{"company":"<company name>","company_industry":"<what this company does>","role_title":"<job title>","employment_type":"full-time","location":"<city, country>","start_date":"<MM/YYYY>","end_date":"<MM/YYYY or Present>","responsibilities":["<responsibility 1>","<responsibility 2>"],"achievements":[{"statement":"<achievement>","impact_metrics":{"type":"","value":"","unit":""}}],"tech_stack":["<technology used>"]}],"projects":[{"project_name":"<name>","description":"<description>","role":"<your role>","technologies":["<tech>"],"outcomes":["<outcome>"]}],"education":[{"institution":"<university name>","degree":"<degree name>","field_of_study":"<field>","end_year":"<YYYY>"}],"certifications":[{"name":"<certification name>","issuing_body":"<issuer>"}],"languages":[{"language":"<language>","proficiency":"native"}],"ats_metadata":{"keywords":["<keyword1>","<keyword2>"]}}}
+{"schema_version":"1.0","resume":{"personal_info":{"full_name":"<full name from resume>","preferred_name":null,"headline":"<job title/headline>","email":"<email address>","phone":"<phone number>","location":{"city":"<city>","state":"<state or null>","country":"<country>"},"linkedin":"<linkedin url or null>","github":"<github url or null>","portfolio":"<personal website or portfolio url or null>"},"professional_summary":{"summary_text":"<summary paragraph>","years_experience":<number or null>,"seniority_level":"<senior/mid/etc>","industries":["<industry1>"]},"core_skills":{"technical_skills":["<tech skill 1>","<tech skill 2>"],"functional_skills":["<functional skill>"],"tools_platforms":["<tool 1>","<tool 2>"],"methodologies":["<method 1>"],"domains":["<domain 1>"]},"work_experience":[{"company":"<company name>","company_industry":"<what this company does>","role_title":"<job title>","employment_type":"full-time","location":"<city, country>","start_date":"<MM/YYYY>","end_date":"<MM/YYYY or Present>","responsibilities":["<responsibility 1>","<responsibility 2>"],"achievements":[{"statement":"<achievement>","impact_metrics":{"type":"","value":"","unit":""}}],"tech_stack":["<technology used>"]}],"projects":[{"project_name":"<name>","description":"<description>","role":"<your role>","technologies":["<tech>"],"outcomes":["<outcome>"]}],"education":[{"institution":"<university name>","degree":"<degree name>","field_of_study":"<field>","end_year":"<YYYY>"}],"certifications":[{"name":"<certification name>","issuing_body":"<issuer>"}],"languages":[{"language":"<language>","proficiency":"native"}],"ats_metadata":{"keywords":["<keyword1>","<keyword2>"]}}}
 
 IMPORTANT: Replace ALL placeholder values like <full name from resume> with actual content. Do NOT output this template as-is.
 /no_think"""
@@ -91,6 +92,16 @@ def parse_chunk_fast(chunk: str, chunk_index: int, total_chunks: int, model: str
             from langchain_anthropic import ChatAnthropic
             model_name = model.split(":", 1)[1]
             llm = ChatAnthropic(model=model_name, api_key=api_key, temperature=0)
+        elif model and model.startswith("omniroute:"):
+            # Omniroute model: omniroute:<model_id> (e.g., omniroute:aug/claude-sonnet-4.6)
+            from langchain_openai import ChatOpenAI
+            model_name = model.split(":", 1)[1]
+            llm = ChatOpenAI(
+                model=model_name,
+                base_url=settings.OMNIROUTE_BASE_URL,
+                api_key=settings.OMNIROUTE_API_KEY or "not-needed",
+                temperature=0,
+            )
         else:
             # Default: local Ollama
             from langchain_ollama import ChatOllama
@@ -149,6 +160,36 @@ def parse_chunk_fast(chunk: str, chunk_index: int, total_chunks: int, model: str
                 logger.warning(f"⚠️  Chunk {chunk_index + 1}: Empty template persisted — debug at {debug_file}")
                 return {}
 
+        # Also retry if personal_info is missing but other data was extracted
+        # (partial extraction case: LLM got work experience but missed name/email)
+        if isinstance(pi, dict) and not pi.get("full_name") and not pi.get("email"):
+            we = resume_data.get("work_experience", [])
+            if we and any(exp.get("company") for exp in we if isinstance(exp, dict)):
+                logger.warning(f"⚠️  Chunk {chunk_index + 1}/{total_chunks}: Partial extraction — missing personal info, retrying")
+                retry_prompt = f"Extract ONLY the personal info (name, email, phone, location) from this resume text. Return JSON with personal_info field.\n\nResume text:\n{chunk[:2000]}"
+                retry_response = llm.invoke([HumanMessage(content=retry_prompt)])
+                retry_result = extract_json_from_llm(retry_response.content.strip())
+                if retry_result:
+                    retry_pi = retry_result.get("resume", retry_result).get("personal_info", {})
+                    if retry_pi.get("full_name") or retry_pi.get("email"):
+                        # Merge personal info back into original result
+                        original_pi = result.get("resume", result).get("personal_info", {})
+                        if not original_pi.get("full_name") and retry_pi.get("full_name"):
+                            result["resume"]["personal_info"]["full_name"] = retry_pi["full_name"]
+                        if not original_pi.get("email") and retry_pi.get("email"):
+                            result["resume"]["personal_info"]["email"] = retry_pi["email"]
+                        if not original_pi.get("phone") and retry_pi.get("phone"):
+                            result["resume"]["personal_info"]["phone"] = retry_pi["phone"]
+                        loc = retry_pi.get("location", {})
+                        if isinstance(loc, dict):
+                            orig_loc = result["resume"]["personal_info"].get("location", {})
+                            if not orig_loc.get("city") and loc.get("city"):
+                                result["resume"]["personal_info"]["location"]["city"] = loc["city"]
+                            if not orig_loc.get("country") and loc.get("country"):
+                                result["resume"]["personal_info"]["location"]["country"] = loc["country"]
+                        logger.info(f"✓  Chunk {chunk_index + 1}: Retry enriched personal info")
+                        return result
+
         logger.info(f"✓  Chunk {chunk_index + 1}/{total_chunks}: Parsed in {elapsed:.1f}s")
         return result
 
@@ -177,7 +218,7 @@ def merge_chunks(chunks: list[dict]) -> dict:
         # Personal info: first non-empty wins
         pi = r.get("personal_info", {})
         if isinstance(pi, dict):
-            for f in ["full_name", "preferred_name", "headline", "email", "phone", "linkedin", "github"]:
+            for f in ["full_name", "preferred_name", "headline", "email", "phone", "linkedin", "github", "portfolio"]:
                 val = pi.get(f)
                 if val and not resume["personal_info"].get(f):
                     resume["personal_info"][f] = str(val).strip()
@@ -365,21 +406,29 @@ def _normalize_to_flat(v1_schema: dict) -> dict:
         "phone": pi.get("phone", ""),
         "location": location_str,
         "linkedin": pi.get("linkedin", ""),
+        "github": pi.get("github", ""),
         "headline": pi.get("headline", ""),
         "summary": ps.get("summary_text", ""),
+        "years_experience": ps.get("years_experience"),
+        "seniority_level": ps.get("seniority_level", ""),
         "experience": experience,
         "skills": skills,
         "education": [{"degree": e.get("degree", ""), "institution": e.get("institution", ""), "year": e.get("end_year", "")} for e in resume.get("education", [])],
         "certifications": certifications,
+        "languages": resume.get("languages", []),
+        "preferences": resume.get("preferences", {}),
+        "ats_metadata": resume.get("ats_metadata", {}),
         "interests": [],
     }
 
 
 def parse_resume_with_ai(raw_text: str, model: str | None = None, api_key: str | None = None) -> dict:
     """
-    Two-pass resume parser with progress logging.
+    Resume parser with progress logging.
 
-    Pass 1 (FAST): Extract raw data from chunks using the specified model (or default qwen3.5)
+    If model="deterministic", uses the Feature Scoring system (no LLM required).
+    Otherwise, uses the specified LLM model for extraction.
+
     Returns flat dict with _full_schema key for v1.0 storage.
     """
     total_start = time.time()
@@ -388,6 +437,86 @@ def parse_resume_with_ai(raw_text: str, model: str | None = None, api_key: str |
         result = _empty_flat()
         result["_full_schema"] = _empty_v1_schema()
         return result
+
+    # Use deterministic parser if requested
+    if model and model.startswith("deterministic"):
+        logger.info("━━━ DETERMINISTIC PARSE START ━━━")
+        try:
+            from app.ingestion.deterministic_parser import parse_resume_deterministic, parsed_resume_to_dict
+            parsed = parse_resume_deterministic(raw_text)
+            result = parsed_resume_to_dict(parsed)
+            # Create v1 schema from deterministic parse
+            v1_schema = _empty_v1_schema()
+            v1_schema["resume"]["personal_info"]["full_name"] = parsed.name
+            v1_schema["resume"]["personal_info"]["email"] = parsed.email
+            v1_schema["resume"]["personal_info"]["phone"] = parsed.phone
+            v1_schema["resume"]["personal_info"]["linkedin"] = parsed.linkedin
+            if parsed.location:
+                loc_parts = [p.strip() for p in parsed.location.split(",")]
+                if len(loc_parts) >= 2:
+                    v1_schema["resume"]["personal_info"]["location"]["city"] = loc_parts[0]
+                    v1_schema["resume"]["personal_info"]["location"]["country"] = loc_parts[1]
+                elif loc_parts:
+                    v1_schema["resume"]["personal_info"]["location"]["city"] = loc_parts[0]
+            # Populate core_skills from deterministic parser
+            if parsed.skills:
+                v1_schema["resume"]["core_skills"]["technical_skills"] = parsed.skills
+            # Populate work_experience
+            for exp in parsed.experience:
+                # Parse dates properly - format is "Location • StartDate - EndDate"
+                dates_raw = exp.dates
+                start_date = ""
+                end_date = ""
+                location = exp.location
+                if "•" in dates_raw:
+                    # Split on bullet: "Location • StartDate - EndDate"
+                    parts = dates_raw.split("•")
+                    if len(parts) >= 2:
+                        # First part is location
+                        if not location:
+                            location = parts[0].strip()
+                        # Second part is dates
+                        date_part = parts[1].strip()
+                        if "-" in date_part:
+                            date_parts = date_part.split("-", 1)
+                            start_date = date_parts[0].strip()
+                            end_date = date_parts[1].strip()
+                        else:
+                            start_date = date_part
+                elif dates_raw:
+                    start_date = dates_raw
+
+                v1_schema["resume"]["work_experience"].append({
+                    "company": exp.company,
+                    "role_title": exp.title,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "location": location,
+                    "achievements": [{"statement": b, "impact_metrics": {"type": "", "value": "", "unit": ""}} for b in exp.bullets],
+                    "responsibilities": [],
+                })
+            # Populate education
+            for edu in parsed.education:
+                v1_schema["resume"]["education"].append({
+                    "institution": edu.school,
+                    "degree": edu.degree,
+                    "field_of_study": "",
+                    "end_year": edu.dates.split("•")[0].strip() if "•" in edu.dates else edu.dates,
+                })
+            # Populate certifications
+            for cert in parsed.certifications:
+                v1_schema["resume"]["certifications"].append({"name": cert, "issuing_body": ""})
+            # Populate summary
+            if parsed.summary:
+                v1_schema["resume"]["professional_summary"]["summary_text"] = parsed.summary
+            result["_full_schema"] = v1_schema
+            elapsed = time.time() - total_start
+            logger.info(f"━━━ DETERMINISTIC PARSE COMPLETE ━━━ {elapsed:.1f}s | "
+                       f"{len(parsed.experience)} exp, {len(parsed.skills)} skills")
+            return result
+        except Exception as e:
+            logger.error(f"Deterministic parser failed: {e}, falling back to LLM")
+            # Fall through to LLM parsing
 
     try:
         chunks = chunk_resume(raw_text)
@@ -408,6 +537,32 @@ def parse_resume_with_ai(raw_text: str, model: str | None = None, api_key: str |
         merge_start = time.time()
         v1_schema = merge_chunks(parsed_chunks)
         logger.info(f"✓  Merge complete in {time.time() - merge_start:.1f}s")
+
+        # Enrich missing personal info from raw text (regex fallback)
+        resume_data = v1_schema.get("resume", {})
+        pi = resume_data.get("personal_info", {})
+        missing_fields = []
+        if isinstance(pi, dict):
+            if not pi.get("full_name"):
+                missing_fields.append("name")
+            if not pi.get("email"):
+                missing_fields.append("email")
+            if not pi.get("phone"):
+                missing_fields.append("phone")
+            loc = pi.get("location", {})
+            if isinstance(loc, dict) and not loc.get("city") and not loc.get("country"):
+                missing_fields.append("location")
+
+        if missing_fields:
+            logger.info(f"  Missing personal info after LLM: {missing_fields} — applying regex fallback")
+            v1_schema = _enrich_missing_personal_info(raw_text, v1_schema)
+
+        # Clean summary - remove header info that LLM may have included
+        resume_data = v1_schema.get("resume", {})
+        ps = resume_data.get("professional_summary", {})
+        if isinstance(ps, dict) and ps.get("summary_text"):
+            pi = resume_data.get("personal_info", {})
+            ps["summary_text"] = _clean_summary(ps["summary_text"], pi)
 
         # Normalize
         flat = _normalize_to_flat(v1_schema)
@@ -436,6 +591,207 @@ def get_confidence_scores(raw_text: str) -> dict:
     return {}
 
 
+def _enrich_missing_personal_info(raw_text: str, parsed: dict) -> dict:
+    """
+    Fill missing personal_info fields from raw text using regex heuristics.
+    Called after LLM extraction to catch fields the model missed.
+    """
+    resume = parsed.get("resume", parsed)
+    pi = resume.get("personal_info", {})
+    if not isinstance(pi, dict):
+        return parsed
+
+    lines = [l.strip() for l in raw_text.split("\n") if l.strip()]
+
+    # --- Extract name if missing ---
+    if not pi.get("full_name"):
+        name_line = ""
+        for line in lines[:8]:
+            if not line:
+                continue
+            words = line.split()
+            # Skip section headers (all caps, short)
+            if len(words) <= 3 and line.isupper():
+                common_headers = {"SUMMARY", "EXPERIENCE", "EDUCATION", "SKILLS", "CERTIFICATIONS", "PROJECTS", "CONTACT", "PROFILE"}
+                if line in common_headers:
+                    continue
+
+            # Strategy 1: Standalone name line (no contact info)
+            if not re.search(r'[@]', line) and not re.search(r'https?://|www\.', line, re.IGNORECASE):
+                if not re.search(r'\d{3}[-.\s]?\d{3,4}[-.\s]?\d{3,4}', line):
+                    if 1 <= len(words) <= 5 and any(c.isalpha() for c in line):
+                        name_line = line
+                        break
+
+            # Strategy 2: Name at start of a header line with contact info
+            # Pattern: "FIRSTNAME LASTNAME Title/Role ... | Phone | Email | LinkedIn"
+            # The name is the first 2-4 words before any title/role keywords
+            if '|' in line or '@' in line:
+                words_in_line = line.split()
+                title_keywords = {'Senior', 'Lead', 'Principal', 'Director', 'Manager', 'Engineer', 'Analyst', 'Specialist', 'Consultant', 'Architect', 'Officer', 'Executive', 'VP', 'CTO', 'CIO', 'CEO', 'Full-Time', 'Candidate'}
+                # Find where the title starts (first title keyword or non-alpha word like /)
+                name_words = []
+                for w in words_in_line:
+                    if w in title_keywords or not w.isalpha() or w.upper() == w and len(w) > 1 and w not in {'IT', 'UK', 'US', 'NZ', 'AI'}:
+                        # Could be a title keyword, abbreviation, or all-caps word that's not a name
+                        if w in title_keywords or not w.isalpha():
+                            break
+                        # All-caps word - could be part of name or abbreviation
+                        name_words.append(w)
+                    else:
+                        break
+                # If we didn't collect enough words, try a simpler approach
+                if len(name_words) < 2:
+                    name_words = []
+                    for w in words_in_line:
+                        if w.isalpha() and w[0].isupper():
+                            name_words.append(w)
+                            if len(name_words) >= 2:
+                                break
+                        else:
+                            break
+                if 2 <= len(name_words) <= 4:
+                    name_line = ' '.join(name_words)
+                    break
+
+        if name_line:
+            pi["full_name"] = name_line
+            logger.info(f"  Regex fallback: extracted name '{name_line}'")
+
+    # --- Extract email if missing ---
+    if not pi.get("email"):
+        email_match = re.search(r'[\w.-]+@[\w.-]+\.[\w]+', raw_text)
+        if email_match:
+            pi["email"] = email_match.group(0)
+            logger.info(f"  Regex fallback: extracted email '{pi['email']}'")
+
+    # --- Extract phone if missing ---
+    if not pi.get("phone"):
+        phone_match = re.search(r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}', raw_text)
+        if phone_match:
+            pi["phone"] = phone_match.group(0)
+            logger.info(f"  Regex fallback: extracted phone '{pi['phone']}'")
+
+    # --- Extract LinkedIn if missing ---
+    if not pi.get("linkedin"):
+        linkedin_match = re.search(r'linkedin\.com/in/[\w-]+', raw_text, re.IGNORECASE)
+        if linkedin_match:
+            pi["linkedin"] = f"https://{linkedin_match.group(0)}"
+            logger.info(f"  Regex fallback: extracted LinkedIn '{pi['linkedin']}'")
+
+    # --- Extract location if missing ---
+    if not pi.get("location") or not (pi.get("location", {}).get("city") or pi["location"].get("country")):
+        loc = pi.get("location", {"city": "", "state": "", "country": ""})
+        if not loc.get("city") and not loc.get("country"):
+            skip_location_words = {'Inc', 'Ltd', 'LLC', 'Corp', 'Company', 'Group', 'Team',
+                                   'Manager', 'Director', 'VP', 'CEO', 'CTO', 'Specialist',
+                                   'Engineer', 'Analyst', 'Consultant', 'Senior', 'Lead',
+                                   'Principal', 'Officer', 'Executive', 'Project', 'IT', 'Infrastructure',
+                                   'Limited', 'Healthcare', 'Pharmaceutical', 'Products'}
+
+            # Find "City, Country/State" by locating commas and looking backward for city name
+            search_text = raw_text[:2000]
+            for comma_match in re.finditer(r',\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,2})', search_text):
+                rest = comma_match.group(1).strip()
+                # Look backward from comma for city name (1-3 uppercase words not in skip list)
+                before_comma = search_text[:comma_match.start()].rstrip()
+                words_before = before_comma.split()
+                city_words = []
+                for w in reversed(words_before):
+                    if w and w[0].isupper() and w.isalpha() and w not in skip_location_words:
+                        city_words.insert(0, w)
+                        if len(city_words) >= 3:
+                            break
+                    else:
+                        break
+
+                if city_words:
+                    city = ' '.join(city_words)
+                    if len(city_words) == 1 and len(city) <= 3:
+                        continue
+                    loc["city"] = city
+                    rest_parts = [p.strip() for p in rest.split(",")]
+                    if len(rest_parts) >= 2:
+                        loc["state"] = rest_parts[0]
+                        loc["country"] = rest_parts[1]
+                    elif len(rest) <= 3:
+                        loc["state"] = rest
+                    else:
+                        loc["country"] = rest
+                    pi["location"] = loc
+                    logger.info(f"  Regex fallback: extracted location '{city}, {rest}'")
+                    break
+
+    resume["personal_info"] = pi
+    return parsed
+
+
+def _clean_summary(summary: str, personal_info: dict) -> str:
+    """
+    Remove header info (name, title, location, contact) from summary text.
+    The LLM sometimes includes the entire header line in the summary.
+    Format: "NAME Title City, Country | Phone | Email | LinkedIn Summary text..."
+    The actual summary comes AFTER the last pipe (or after contact info).
+    """
+    if not summary:
+        return summary
+
+    # First, try to extract content after the last pipe (most reliable)
+    if '|' in summary:
+        parts = summary.split('|')
+        # Check if the last part looks like summary text (longer than contact info)
+        last_part = parts[-1].strip()
+        if len(last_part) > 30:
+            # This is likely the actual summary
+            cleaned = last_part
+            # Still clean any remaining header fragments
+        else:
+            cleaned = summary
+    else:
+        cleaned = summary
+
+    # Remove name if it appears at the start
+    full_name = personal_info.get("full_name", "")
+    if full_name and cleaned.upper().startswith(full_name.upper()):
+        cleaned = cleaned[len(full_name):].strip()
+
+    # Remove common title/headline patterns (order matters - longer patterns first)
+    title_patterns = [
+        r'Senior\s+Project\s+Manager\s*/\s*IT\s+Infrastructure\s+Specialist',
+        r'Senior\s+Project\s+Manager',
+        r'IT\s+Infrastructure\s+Specialist',
+        r'/\s*IT\s+Infrastructure\s+Specialist',
+        r'Project\s+Manager',
+    ]
+    for pattern in title_patterns:
+        cleaned = re.sub(pattern, '', cleaned, count=1).strip()
+
+    # Remove location patterns (City, Country) at the start
+    cleaned = re.sub(r'^[A-Z][a-zA-Z\s]+,\s*[A-Z][a-zA-Z\s]+', '', cleaned).strip()
+
+    # Remove phone numbers (require at least 7 digits to avoid matching year numbers like "24")
+    cleaned = re.sub(r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}', '', cleaned).strip()
+
+    # Remove email addresses
+    cleaned = re.sub(r'[\w.-]+@[\w.-]+\.[\w]+', '', cleaned).strip()
+
+    # Remove LinkedIn URLs
+    cleaned = re.sub(r'linkedin\.com/in/[\w-]+', '', cleaned).strip()
+
+    # Remove pipe separators and clean up whitespace
+    cleaned = re.sub(r'\s*\|\s*', ' ', cleaned).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+
+    # Remove leading/trailing special characters and slashes
+    cleaned = cleaned.strip('-.| /')
+
+    # If the cleaned summary is too short or empty, return original
+    if len(cleaned) < 20:
+        return summary
+
+    return cleaned
+
+
 def _fallback_parse(raw_text: str) -> dict:
     result = _empty_flat()
     lines = [l.strip() for l in raw_text.split("\n") if l.strip()]
@@ -454,8 +810,8 @@ def _fallback_parse(raw_text: str) -> dict:
 
 
 def _empty_flat() -> dict:
-    return {"full_name": "", "email": "", "phone": "", "location": "", "linkedin": "", "headline": "", "summary": "", "experience": [], "skills": {"technical": [], "tools": [], "soft": []}, "education": [], "certifications": [], "interests": []}
+    return {"full_name": "", "email": "", "phone": "", "location": "", "linkedin": "", "github": "", "headline": "", "summary": "", "years_experience": None, "seniority_level": "", "experience": [], "skills": {"technical": [], "tools": [], "soft": []}, "education": [], "certifications": [], "languages": [], "preferences": {}, "ats_metadata": {}, "interests": []}
 
 
 def _empty_v1_schema() -> dict:
-    return {"schema_version": "1.0", "resume": {"personal_info": {"full_name": "", "preferred_name": None, "headline": "", "email": "", "phone": "", "location": {"city": "", "state": "", "country": ""}, "linkedin": "", "github": ""}, "professional_summary": {"summary_text": "", "years_experience": None, "seniority_level": "", "industries": []}, "core_skills": {"technical_skills": [], "functional_skills": [], "tools_platforms": [], "methodologies": [], "domains": []}, "work_experience": [], "projects": [], "education": [], "certifications": [], "achievements": [], "languages": [], "preferences": {"preferred_roles": [], "preferred_locations": [], "remote_preference": "", "salary_expectation": {"min": "", "max": "", "currency": ""}}, "ats_metadata": {"keywords": [], "completeness_score": 0, "last_updated": ""}}}
+    return {"schema_version": "1.0", "resume": {"personal_info": {"full_name": "", "preferred_name": None, "headline": "", "email": "", "phone": "", "location": {"city": "", "state": "", "country": ""}, "linkedin": "", "github": "", "portfolio": ""}, "professional_summary": {"summary_text": "", "years_experience": None, "seniority_level": "", "industries": []}, "core_skills": {"technical_skills": [], "functional_skills": [], "tools_platforms": [], "methodologies": [], "domains": []}, "work_experience": [], "projects": [], "education": [], "certifications": [], "achievements": [], "languages": [], "preferences": {"preferred_roles": [], "preferred_locations": [], "remote_preference": "", "salary_expectation": {"min": "", "max": "", "currency": ""}}, "ats_metadata": {"keywords": [], "completeness_score": 0, "last_updated": ""}}}
